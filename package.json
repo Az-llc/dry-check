@@ -1,0 +1,17 @@
+{
+  "name": "dry-check",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Claude Code plugin that finds duplicated logic in TypeScript/JavaScript repositories and keeps the copies that can rot.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/port.test.mjs test/scan.test.mjs test/ai.test.mjs test/safety.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

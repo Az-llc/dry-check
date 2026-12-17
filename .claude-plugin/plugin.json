@@ -1,0 +1,12 @@
+{
+  "name": "dry-check",
+  "version": "0.1.0",
+  "description": "Finds duplicated logic in a TypeScript/JavaScript repository: free static analysis finds candidate pairs, Claude judges them, tries to merge them in a copy under the repository's type check, and keeps the duplicates that would leave a bug if only one copy changed.",
+  "author": {
+    "name": "Az LLC",
+    "url": "https://www.az-llc.com/"
+  },
+  "homepage": "https://www.az-llc.com/",
+  "license": "MIT",
+  "keywords": ["dry", "duplicate-code", "refactoring", "typescript", "javascript", "skill"]
+}

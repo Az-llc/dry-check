@@ -1,0 +1,15 @@
+{
+  "name": "az-llc-dry-check",
+  "description": "dry-check, a Claude Code plugin by Az LLC",
+  "owner": {
+    "name": "Az LLC",
+    "url": "https://www.az-llc.com/"
+  },
+  "plugins": [
+    {
+      "name": "dry-check",
+      "source": "./",
+      "description": "Finds duplicated logic in a TypeScript/JavaScript repository and keeps the duplicates that would leave a bug if only one copy changed."
+    }
+  ]
+}
