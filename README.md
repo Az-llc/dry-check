@@ -14,7 +14,7 @@ Static analysis finds the candidates for free; Claude decides which are real and
 | families | free | Exact families: functions equal up to literals or names, equal statement windows, constants with the same value, string lists with the same members, equality chains over the same enum members, repeated property rewrites, quoting, readers of the same data file, helpers bypassed by direct package calls. |
 | judge | AI | One small-model call per pair: do the two places hold the same rule, are they only related, or unrelated? |
 | merge | AI | For family pairs judged related (and, with `--merge-groups same,related`, pairs judged the same), an agent merges the two places into one shared function, constant or type in a copy of the repository. A pair is real when the change reaches both places and the type check reports no new errors. |
-| rot | AI | One call per group of real duplicates (pairs judged the same and pairs the merge confirmed, joined where places overlap): keep it only if a one-sided change would leave a bug or a half-done fix; drop values fixed by an external specification or protocol, tiny generic helpers and test fixtures. |
+| rot | AI | One call per group of real duplicates (pairs judged the same and pairs the merge confirmed, joined where places overlap; a group too large for one question is asked pair by pair, so one rule can appear in several findings): keep it only if a one-sided change would leave a bug or a half-done fix; drop values fixed by an external specification or protocol, tiny generic helpers and test fixtures. |
 
 The result is a ranked report (`report.md` and `report.json`) with `file:line` for every place, the shared rule, why it is a hazard and what would break. Each group says how it was confirmed: merged in a copy and type-checked, or judged the same by the model only.
 
@@ -54,7 +54,7 @@ node skills/dry-check/scripts/dry-check.mjs --help
 
 ## Cost and accuracy
 
-- Measured on the pipeline this plugin is ported from: about 12-16 USD on two mid-size open-source TS repos (the merge stage). The rot stage is new and its cost is not measured yet; the estimate printed before any AI call is the figure to go by.
+- Measured on the pipeline this plugin is ported from: about 12-16 USD on two mid-size open-source TS repos (the merge stage). The rot stage cost about 0.015 USD a question on one open-source TS repository; the estimate printed before any AI call is the figure to go by.
 - Recall on those two repos: 23 of 23 known duplicates on each, with the caveat that steps were added after looking at those answers.
 
 ## Safety

@@ -48,28 +48,45 @@ export function groupsOf(pairs) {
   return [...groups.values()];
 }
 
+const span = (p) => p[2] - p[1] + 1;
+const samePlace = (p, q) => overlap(p, q) && (Math.min(p[2], q[2]) - Math.max(p[1], q[1]) + 1) * 2 >= Math.max(p[2], q[2]) - Math.min(p[1], q[1]) + 1;
+
+export function rotUnits(pairs) {
+  return groupsOf(pairs).flatMap((g) => {
+    if (new Set(g.flatMap((r) => [r.a, r.b])).size <= MAX_PLACES_SHOWN) return [{ shown: g, pairs: g.length }];
+    const units = [];
+    const sized = g.map((r) => ({ r, a: splitLoc(r.a), b: splitLoc(r.b) }));
+    sized.sort((x, y) => (y.r.evidence === "merge") - (x.r.evidence === "merge") || span(y.a) + span(y.b) - span(x.a) - span(x.b));
+    for (const x of sized) {
+      const u = units.find((v) => (samePlace(x.a, v.a) && samePlace(x.b, v.b)) || (samePlace(x.a, v.b) && samePlace(x.b, v.a)));
+      if (u) u.pairs++;
+      else units.push({ a: x.a, b: x.b, shown: [x.r], pairs: 1 });
+    }
+    return units.map(({ shown, pairs: n }) => ({ shown, pairs: n }));
+  });
+}
+
 const fenceFor = (text) => "`".repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
 
 export function rotGroups(ctx, out, mergeGroups) {
   const read = placeReader(ctx.root);
-  return groupsOf(realPairs(ctx, out, mergeGroups)).map((pairs) => {
+  return rotUnits(realPairs(ctx, out, mergeGroups)).map(({ shown: pairs, pairs: count }) => {
     const places = [...new Set(pairs.flatMap((r) => [r.a, r.b]))].sort();
     const texts = places.map(read);
     const id = createHash("sha1").update(places.map((p, i) => `${p}\0${texts[i]}`).join("\n")).digest("hex").slice(0, 16);
     const evidence = pairs.some((r) => r.evidence === "merge") ? "merge" : "judge";
     const notes = [...new Set(pairs.map((r) => r.note).filter(Boolean))].slice(0, 8);
-    return { id, places, texts, pairs: pairs.length, evidence, notes, patches: pairs.map((r) => r.patch).filter(Boolean) };
+    return { id, places, texts, pairs: count, evidence, notes, patches: pairs.map((r) => r.patch).filter(Boolean) };
   });
 }
 
 export function rotPrompt(g) {
-  const shown = g.places.slice(0, MAX_PLACES_SHOWN).map((p, i) => {
+  const shown = g.places.map((p, i) => {
     const body = splitLines(g.texts[i]);
     const text = body.length > MAX_LINES_PER_PLACE ? `${body.slice(0, MAX_LINES_PER_PLACE).join("\n")}\n(... ${body.length - MAX_LINES_PER_PLACE} more lines)` : g.texts[i];
     const fence = fenceFor(text);
     return `### P${i + 1} ${p}\n${fence}\n${text}\n${fence}`;
   });
-  const rest = g.places.slice(MAX_PLACES_SHOWN).map((p, i) => `P${MAX_PLACES_SHOWN + i + 1} ${p}`);
   return `The places below are in one repository. An earlier step found that they repeat the same logic, constant, wording or type. Decide whether this repetition can rot: changing one place without the others would leave a bug or a half-done fix.
 
 Keep the group (keep true) only when both hold:
@@ -87,7 +104,7 @@ risk: "high" when a one-sided change gives wrong results, lost or corrupted data
 The places may hold more than one repeated rule; judge the one that would do the most harm, and list in "must_change" only the places that hold it. Base every statement on the code shown here; do not assume comments, callers or documents that are not shown.
 
 Places (line numbers are those of the files as they are now):
-${shown.join("\n\n")}${rest.length ? `\n\nFurther places of the group, not shown: ${rest.join(", ")}` : ""}
+${shown.join("\n\n")}
 ${g.notes.length ? `\nNotes from the earlier step on what they share:\n${g.notes.map((n) => `- ${n}`).join("\n")}\n` : ""}
 End your reply with one JSON line and nothing after it:
 {"keep": true|false, "drop_reason": "<one of the four, or empty when kept>", "rule": "<what the places share, at most 20 words>", "reason": "<why this repetition is or is not a hazard, at most 25 words>", "breaks": "<what goes wrong if only one place changes, at most 30 words; empty when dropped>", "risk": "high|medium|low", "must_change": ["P1", "P2"]}`;

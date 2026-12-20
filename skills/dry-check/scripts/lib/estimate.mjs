@@ -5,14 +5,14 @@ import { judgeState } from "./judge.mjs";
 import { mergeState } from "./merge.mjs";
 import { rotState } from "./rot.mjs";
 
-export const USD_PER_CALL = { judge: 0.0015, merge: 0.05, rot: 0.05 };
+export const USD_PER_CALL = { judge: 0.0015, merge: 0.05, rot: 0.015 };
 export const PRICE_BASIS = {
   judge: "measured: 0.0013-0.0015 USD a pair on earlier runs (haiku, one pair a call)",
   merge: "measured: 0.04-0.053 USD a pair, fix rounds included, on two mid-size open-source TS repositories (sonnet, medium)",
-  rot: "not measured on a real repository yet; one call on a small fixture cost 0.04 USD",
+  rot: "measured: 0.015 USD a question on one open-source TS repository (sonnet, medium)",
 };
-export const PROJECTION = { sameShare: 0.31, relatedFamilyShare: 0.49, realShareOfMerged: 0.29, pairsPerGroup: 3.4 };
-export const PROJECTION_BASIS = "shares measured on two mid-size open-source TS repositories: judged same 28-34% of pairs, family pairs judged related 44-54%, merged pairs real 29%, 2.2-4.5 real pairs per group";
+export const PROJECTION = { sameShare: 0.31, relatedFamilyShare: 0.49, realShareOfMerged: 0.29, pairsPerGroup: 1.1 };
+export const PROJECTION_BASIS = "shares measured on two mid-size open-source TS repositories: judged same 28-34% of pairs, family pairs judged related 44-54%, merged pairs real 29%; 1.1 real pairs per question measured on one repository";
 export const STAGES = ["judge", "merge", "rot"];
 
 export function spentByStage(out) {

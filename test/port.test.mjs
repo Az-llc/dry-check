@@ -6,7 +6,7 @@ import { comparePaths } from "../skills/dry-check/scripts/lib/files.mjs";
 import { parseVerdicts } from "../skills/dry-check/scripts/lib/judge.mjs";
 import { loadRanks, topPairs } from "../skills/dry-check/scripts/lib/lists.mjs";
 import { isReal, lastJson, touched } from "../skills/dry-check/scripts/lib/merge.mjs";
-import { groupsOf, parseRot } from "../skills/dry-check/scripts/lib/rot.mjs";
+import { groupsOf, MAX_PLACES_SHOWN, parseRot, rotUnits } from "../skills/dry-check/scripts/lib/rot.mjs";
 import { newErrors, parseTscOutput } from "../skills/dry-check/scripts/lib/typescript.mjs";
 import { pyRound, wordPairs } from "../skills/dry-check/scripts/lib/wordpairs.mjs";
 
@@ -94,6 +94,14 @@ test("groupsOf joins pairs that share or overlap a place", () => {
   ]);
   assert.equal(g.length, 2);
   assert.equal(g[0].length, 2);
+});
+
+test("rotUnits asks about every pair of a group too large for one question, and only once about near-identical pairs", () => {
+  const chain = Array.from({ length: MAX_PLACES_SHOWN + 5 }, (_, i) => ({ a: `f${i}.ts:1-10`, b: `f${i + 1}.ts:5-14`, evidence: "judge" }));
+  const units = rotUnits([...chain, { a: "f1.ts:5-13", b: "f0.ts:1-9", evidence: "judge" }, { a: "x.ts:1-2", b: "y.ts:1-2", evidence: "judge" }]);
+  assert.equal(units.length, chain.length + 1);
+  assert.equal(units.reduce((n, u) => n + u.pairs, 0), chain.length + 2);
+  for (const u of units) assert.ok(new Set(u.shown.flatMap((r) => [r.a, r.b])).size <= MAX_PLACES_SHOWN);
 });
 
 test("type check errors are compared to the baseline as a multiset, ignoring line shifts", () => {
