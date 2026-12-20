@@ -3,12 +3,15 @@ import { createHash } from "node:crypto";
 import { existsSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, relative, resolve, sep } from "node:path";
+import { lastRuns } from "./lib/ask.mjs";
 import { command, NO_EFFORT, Spend } from "./lib/claude.mjs";
 import { isInside, isTsFile, targetContext } from "./lib/files.mjs";
 import { readJson, round, UserError, writeJson } from "./lib/io.mjs";
-import { runJudge } from "./lib/judge.mjs";
+import { judgeState, runJudge } from "./lib/judge.mjs";
 import { checkLabel, DEFAULT_MERGE_GROUPS, mergeDiskCheck, runMerge } from "./lib/merge.mjs";
-import { buildReport, runRot } from "./lib/rot.mjs";
+import { buildReport } from "./lib/report.mjs";
+import { rotState, runRot } from "./lib/rot.mjs";
+import { CLUSTER_STAGE, runRules } from "./lib/rules.mjs";
 import { estimate, spentByStage, STAGES, USD_PER_CALL } from "./lib/estimate.mjs";
 import { runFamiliesStage, runScriptsStage, sourceFingerprint } from "./lib/stages.mjs";
 import { missingDependencies, missingDependenciesMessage, planTypeCheck, publicPlan, resolveTypeScript, uncoveredMessage } from "./lib/typescript.mjs";
@@ -18,26 +21,31 @@ import { measureNodeModules, removeLiveWorkDirs } from "./lib/workspace.mjs";
 const HELP = `dry-check: find duplicated logic in a TypeScript/JavaScript repository.
 
   node dry-check.mjs check    --root <repo> [--out <dir>] [--src <dir>] [--tests <list>] [--tsconfig <file>] [--typescript <dir>]
-  node dry-check.mjs scan     --root <repo> [same options as check]
-  node dry-check.mjs estimate --root <repo> [--out <dir>]
-  node dry-check.mjs run      --root <repo> --max-usd <n> [--out <dir>] [--stages judge,merge,rot]
+  node dry-check.mjs scan     --root <repo> [same options as check] [--stages <list>]
+  node dry-check.mjs estimate --root <repo> [--out <dir>] [--stages <list>]
+  node dry-check.mjs run      --root <repo> --max-usd <n> [--out <dir>] [--stages judge,merge,rot,rules]
   node dry-check.mjs report   --root <repo> [--out <dir>]
 
-scan runs the free stages and prints the AI cost estimate. run makes the AI calls (judge, merge, rot)
-and stops starting new calls once the AI spend recorded in the output folder reaches --max-usd.
+scan runs the free stages and prints the AI cost estimate. run makes the AI calls (judge, merge, rot,
+rules) and stops starting new calls once the AI spend recorded in the output folder reaches --max-usd.
 Every stage caches its results in the output folder, so running a command again resumes.
+--stages picks the AI stages; they always run in the order judge, merge, rot, rules. judge,rot,rules skips the
+merge: nothing is type-checked then, and the pairs judged only related are left out.
 --src, --tests, --tsconfig and --typescript are stored in the output folder and apply to later commands;
 passing one again changes it. --tsconfig is relative to the repository root or absolute (inside the root).
 --typescript <dir> is a TypeScript 5 package used to parse the code when the repository's own TypeScript has
 no classic compiler API (TypeScript 7), or the type checker when the repository has no TypeScript.
 
 Options of run: --merge-groups related|same,related, --judge-model, --judge-effort, --merge-model,
---merge-effort, --rot-model, --rot-effort, --judge-workers, --merge-workers, --rot-workers.
---judge-effort none leaves the effort flag out.`;
+--merge-effort, --rot-model, --rot-effort, --rules-model, --rules-effort, --judge-workers, --merge-workers, --rot-workers,
+--rules-workers.
+--judge-effort none leaves the effort flag out. Without --rules-model, the model of the last rules run in the output
+folder is used, else sonnet.`;
 
 const DEFAULTS = {
   "judge-model": "haiku", "judge-effort": NO_EFFORT, "merge-model": "sonnet", "merge-effort": "medium", "rot-model": "sonnet", "rot-effort": "medium",
-  "judge-workers": "12", "merge-workers": "4", "rot-workers": "4",
+  "rules-model": "sonnet", "rules-effort": "medium",
+  "judge-workers": "12", "merge-workers": "4", "rot-workers": "4", "rules-workers": "4",
 };
 
 const STORED = ["src", "tests", "tsconfig", "typescript"];
@@ -133,6 +141,13 @@ const groupsOf = (cfg) => {
   return g;
 };
 
+const stagesOf = (v) => {
+  const wanted = (v.stages ?? STAGES.join(",")).split(",").map((s) => s.trim()).filter(Boolean);
+  const unknown = wanted.filter((s) => !STAGES.includes(s));
+  if (!wanted.length || unknown.length) throw new UserError(`--stages takes a list of ${STAGES.join(", ")}, not ${v.stages}`);
+  return wanted;
+};
+
 function onSignal(spend, out) {
   const stop = (signal) => {
     killAllChildren();
@@ -145,10 +160,17 @@ function onSignal(spend, out) {
   process.once("SIGTERM", stop);
 }
 
+function rulesModelOf(v, out) {
+  const path = join(out, "rules", "status.json");
+  return v["rules-model"] ?? (existsSync(path) ? readJson(path).model : null) ?? DEFAULTS["rules-model"];
+}
+
 async function main() {
   const { values: v, positionals } = parseCommandLine(process.argv.slice(2));
   const cmd = positionals[0];
   if (v.help || !cmd) return { help: HELP };
+  const wanted = stagesOf(v);
+  const estimateOptions = (out) => ({ wanted, rulesModel: rulesModelOf(v, out) });
   if (cmd === "check") {
     const { ctx, out, cfg, persist } = setup(v, { needScan: false });
     const d = describe(ctx, out, cfg);
@@ -162,27 +184,39 @@ async function main() {
     const mergeGroups = groupsOf(cfg);
     persist();
     const stages = scanStages(ctx, out, d);
-    return { ...publicDescribe(d), stages, estimate: estimate(ctx, out, mergeGroups) };
+    return { ...publicDescribe(d), stages, estimate: estimate(ctx, out, mergeGroups, estimateOptions(out)) };
   }
   const { ctx, out, cfg, persist } = setup(v, { needScan: true });
   const d = describe(ctx, out, cfg);
   const mergeGroups = groupsOf(cfg);
   persist();
   scanStages(ctx, out, d);
-  if (cmd === "estimate") return { out, merge_groups: mergeGroups, ...estimate(ctx, out, mergeGroups) };
-  if (cmd === "report") return reportOf(ctx, out, mergeGroups, d);
+  if (cmd === "estimate") return { out, merge_groups: mergeGroups, ...estimate(ctx, out, mergeGroups, estimateOptions(out)) };
+  if (cmd === "report") {
+    ctx.runs = lastRuns(out);
+    return reportOf(ctx, out, mergeGroups, d, rulesModelOf(v, out));
+  }
   if (cmd !== "run") throw new UserError(`unknown command ${cmd}\n${HELP}`);
 
   const cap = Number(v["max-usd"]);
   if (!(cap > 0)) throw new UserError("run needs --max-usd <USD>, the cap on the AI spend recorded in the output folder");
-  const o = { ...DEFAULTS, ...Object.fromEntries(Object.keys(DEFAULTS).filter((k) => v[k]).map((k) => [k, v[k]])) };
+  const o = { ...DEFAULTS, ...Object.fromEntries(Object.keys(DEFAULTS).filter((k) => v[k]).map((k) => [k, v[k]])), "rules-model": rulesModelOf(v, out) };
+  ctx.runs = lastRuns(out);
   for (const k of Object.keys(DEFAULTS).filter((k) => k.endsWith("-workers"))) {
     if (!/^[1-9]\d*$/.test(o[k])) throw new UserError(`--${k} takes a whole number of 1 or more, not ${o[k]}`);
   }
-  const wanted = (v.stages ?? STAGES.join(",")).split(",");
   if (wanted.includes("merge") && d.missing_dependencies) throw new UserError(missingDependenciesMessage(ctx.root, d.missing_dependencies), 2);
   if (wanted.includes("merge") && d.plan.uncovered.length) throw new UserError(uncoveredMessage(d.plan), 2);
   if (wanted.includes("merge")) mergeDiskCheck(ctx, Number(o["merge-workers"]));
+  if (wanted.includes("rules") && !wanted.includes("judge")) {
+    const open = judgeState(ctx, out).todo.length;
+    if (open) throw new UserError(`the rules stage needs a finished judge stage, and ${open} pairs have no answer yet; run with --stages judge,rot,rules, or with merge as well`);
+  }
+  if (wanted.includes("rules") && !wanted.includes("rot")) {
+    if (wanted.includes("judge") || wanted.includes("merge")) throw new UserError("judge and merge can change the findings that rules groups, so rules needs rot in the same run; add rot to --stages");
+    const open = rotState(ctx, out, mergeGroups).todo.length;
+    if (open) throw new UserError(`the rules stage groups the findings of the rot stage, and ${open} rot groups have no answer yet; run with --stages rot,rules`);
+  }
   try {
     command([]);
   } catch (e) {
@@ -191,7 +225,7 @@ async function main() {
   const spend = new Spend(join(out, "ai-calls.jsonl"), cap);
   onSignal(spend, out);
   const result = { out, cap_usd: cap, merge_groups: mergeGroups, stages: {}, stopped: null };
-  const finish = (stopped) => ({ ...result, stopped, spent_usd: round(spend.spent, 2), spent_by_stage: spentByStage(out), estimate_left: estimate(ctx, out, mergeGroups) });
+  const finish = (stopped) => ({ ...result, stopped, spent_usd: round(spend.spent, 2), spent_by_stage: spentByStage(out), estimate_left: estimate(ctx, out, mergeGroups, estimateOptions(out)) });
   const stopReason = (s) => (s.aborted ? `aborted: ${s.aborted}` : spend.capped ? "cap reached" : "incomplete");
   if (wanted.includes("judge")) {
     const s = await runJudge({ ctx, out, spend, model: o["judge-model"], effort: o["judge-effort"], workers: Number(o["judge-workers"]), estimate: USD_PER_CALL.judge });
@@ -206,16 +240,22 @@ async function main() {
   if (wanted.includes("rot")) {
     const s = await runRot({ ctx, out, spend, mergeGroups, model: o["rot-model"], effort: o["rot-effort"], workers: Number(o["rot-workers"]), estimate: USD_PER_CALL.rot });
     result.stages.rot = s;
-    result.report = reportOf(ctx, out, mergeGroups, d);
+    result.report = reportOf(ctx, out, mergeGroups, d, o["rules-model"]);
+    if (!s.complete || s.aborted) return finish(stopReason(s));
+  }
+  if (wanted.includes("rules")) {
+    const s = await runRules({ ctx, out, spend, mergeGroups, model: o["rules-model"], effort: o["rules-effort"], workers: Number(o["rules-workers"]), estimate: { cluster: USD_PER_CALL[CLUSTER_STAGE], verify: USD_PER_CALL.rules } });
+    result.stages.rules = s;
+    result.report = reportOf(ctx, out, mergeGroups, d, o["rules-model"]);
     if (!s.complete || s.aborted) return finish(stopReason(s));
   }
   return finish(null);
 }
 
-function reportOf(ctx, out, mergeGroups, d) {
+function reportOf(ctx, out, mergeGroups, d, rulesModel) {
   const statusPath = join(out, "merge", "status.json");
   const label = existsSync(statusPath) ? readJson(statusPath).check : checkLabel(d.plan, d.ts.checker, 0);
-  return buildReport({ ctx, out, mergeGroups, checkLabel: label, spentByStage: spentByStage(out) });
+  return buildReport({ ctx, out, mergeGroups, checkLabel: label, spentByStage: spentByStage(out), rulesModel });
 }
 
 main().then((r) => {

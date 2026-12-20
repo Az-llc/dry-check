@@ -1,11 +1,12 @@
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { copyFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { attemptCounts, callOutcome, enterStage, MAX_ATTEMPTS, recordStage, neverGaveUp } from "./ask.mjs";
 import { callFailed, claudeArgs, failureText, inRounds, paidCall, pool, writeAgentSettings } from "./claude.mjs";
 import { splitLinesPy, SequenceMatcher, unifiedDiff } from "./difflib.mjs";
 import { comparePaths, isAgentConfig, isCodeFile, isTsFile, walkTree } from "./files.mjs";
 import { appendJsonl, lastJsonWhere, pairKey, readJson, readJsonl, splitLoc, UserError, writeJson, writeText } from "./io.mjs";
-import { attemptCounts, callOutcome, judgeState, MAX_ATTEMPTS } from "./judge.mjs";
+import { judgeState } from "./judge.mjs";
 import { formatErrors, GENERATED_CONFIG, missingDependencies, missingDependenciesMessage, newErrors, runTsc, writeGeneratedConfig } from "./typescript.mjs";
 import { copyable, copyFiles, copyNodeModules, DISK_SHARE, freeBytes, measureNodeModules, RM_OPTIONS, stampTree, treeFingerprint, withWorkDir, WORK_BASE } from "./workspace.mjs";
 
@@ -85,12 +86,16 @@ export function mergeState(ctx, out, groups) {
   const items = mergeItems(ctx, out, groups);
   const idOf = (r) => `${r.key}#${r.hash}#${r.check}`;
   const rows = readJsonl(join(d, "results.jsonl")).filter((r) => r.check === ctx.checkKey);
-  const attempts = attemptCounts(rows.filter((r) => r.answer == null), idOf);
+  const attempts = attemptCounts(ctx, "merge", rows.filter((r) => r.answer == null), idOf);
   const settled = new Map();
   for (const r of rows) if (r.answer != null || r.final) settled.set(idOf(r), r);
-  const rowOf = (x) => settled.get(idOf({ ...x, check: ctx.checkKey }));
-  const todo = items.filter((x) => !rowOf(x) && (attempts.get(idOf({ ...x, check: ctx.checkKey })) ?? 0) < MAX_ATTEMPTS);
-  return { d, items, rowOf, todo };
+  const itemId = (x) => idOf({ ...x, check: ctx.checkKey });
+  const rowOf = (x) => settled.get(itemId(x));
+  const todo = items.filter((x) => !rowOf(x) && (attempts.get(itemId(x)) ?? 0) < MAX_ATTEMPTS);
+  const statusPath = join(d, "status.json");
+  const recorded = new Set(rows.map(idOf));
+  const ran = (existsSync(statusPath) && readJson(statusPath).check_key === ctx.checkKey) || items.some((x) => recorded.has(itemId(x)));
+  return { d, items, rowOf, todo, open: neverGaveUp(todo, rows, itemId, idOf), ran };
 }
 
 async function baseline(ctx, plan, checker, slot, runDir, d) {
@@ -149,15 +154,19 @@ function writeStatus(ctx, out, groups, plan, checker, aborted = null) {
   const status = {
     groups, pairs: after.items.length, settled: settled.length, real: settled.filter((x) => after.rowOf(x).real).length,
     unsettled: after.todo.length, gave_up: failed.length, gave_up_items: failed.slice(0, 20).map((x) => x.key), complete: after.todo.length === 0,
-    check: checkLabel(plan, checker, errorCount), baseline_errors: errorCount, aborted,
+    check: checkLabel(plan, checker, errorCount), baseline_errors: errorCount, check_key: ctx.checkKey, aborted,
   };
   writeJson(join(after.d, "status.json"), status, 1);
   return status;
 }
 
 export async function runMerge({ ctx, out, spend, checker, plan, groups, model, effort, workers, estimate }) {
+  enterStage(ctx, "merge");
   const { d, todo } = mergeState(ctx, out, groups);
-  if (!todo.length) return writeStatus(ctx, out, groups, plan, checker);
+  if (!todo.length) {
+    recordStage(out, "merge");
+    return writeStatus(ctx, out, groups, plan, checker);
+  }
   const missing = missingDependencies(ctx.root);
   if (missing.length) throw new UserError(missingDependenciesMessage(ctx.root, missing), 2);
   const lang = ctx.sources({ declarations: false, tests: false }).some(isTsFile) ? "TypeScript" : "JavaScript";
@@ -184,6 +193,7 @@ export async function runMerge({ ctx, out, spend, checker, plan, groups, model, 
     const first = await slotOf(0);
     writeJson(join(d, "work.json"), { node_modules: first.nm }, 1);
     const base = await baseline(ctx, plan, checker, first, runDir, d);
+    recordStage(out, "merge");
     first.stamp = stampTree(join(first.dir, "node_modules"));
     const before = treeFingerprint(ctx.root);
     const stopping = () => Boolean(aborted) || spend.capped || spend.stopped;

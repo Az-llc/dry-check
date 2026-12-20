@@ -14,9 +14,10 @@ Static analysis finds the candidates for free; Claude decides which are real and
 | families | free | Exact families: functions equal up to literals or names, equal statement windows, constants with the same value, string lists with the same members, equality chains over the same enum members, repeated property rewrites, quoting, readers of the same data file, helpers bypassed by direct package calls. |
 | judge | AI | One small-model call per pair: do the two places hold the same rule, are they only related, or unrelated? |
 | merge | AI | For family pairs judged related (and, with `--merge-groups same,related`, pairs judged the same), an agent merges the two places into one shared function, constant or type in a copy of the repository. A pair is real when the change reaches both places and the type check reports no new errors. |
-| rot | AI | One call per group of real duplicates (pairs judged the same and pairs the merge confirmed, joined where places overlap; a group too large for one question is asked pair by pair, so one rule can appear in several findings): keep it only if a one-sided change would leave a bug or a half-done fix; drop values fixed by an external specification or protocol, tiny generic helpers and test fixtures. |
+| rot | AI | One call per group of real duplicates (pairs judged the same and pairs the merge confirmed, joined where places overlap; a group too large for one question is asked pair by pair, so one rule can appear in several findings until the next stage): keep it only if a one-sided change would leave a bug or a half-done fix; drop values fixed by an external specification or protocol, tiny generic helpers and test fixtures. |
+| rules | AI | Groups the kept findings that state the same rule, then one call per rule, with read-only tools in a copy of the repository: is it a hazard, a name the type checker already protects, or the two ends of one thing (an event emitted and subscribed to)? For a hazard it also lists differences between the copies today that look unintended. |
 
-The result is a ranked report (`report.md` and `report.json`) with `file:line` for every place, the shared rule, why it is a hazard and what would break. Each group says how it was confirmed: merged in a copy and type-checked, or judged the same by the model only.
+The result is a ranked report (`report.md` and `report.json`) with `file:line` for every place, the shared rule, why it is a hazard and what would break. Each rule appears once. Rules whose copies already differ come first, those with a difference users can see before the others, and the rest follow by risk. These differences are reported by the model, not reproduced. Each rule says how it was confirmed: merged in a copy and type-checked, or judged the same by the model only. The summary gives the hazards per 10,000 lines of scanned source. If the rules stage has not finished, the report says so and lists the findings before grouping.
 
 ## Requirements
 
@@ -49,20 +50,24 @@ The script can also be run by hand:
 ```text
 node skills/dry-check/scripts/dry-check.mjs scan --root <repo>
 node skills/dry-check/scripts/dry-check.mjs run --root <repo> --max-usd 20
+node skills/dry-check/scripts/dry-check.mjs run --root <repo> --max-usd 20 --stages judge,rot,rules
 node skills/dry-check/scripts/dry-check.mjs --help
 ```
 
+`--stages judge,rot,rules` skips the merge: it needs no copy of `node_modules`, but the pairs judged only related are left out and nothing is type-checked. The report says so.
+
 ## Cost and accuracy
 
-- Measured on the pipeline this plugin is ported from: about 12-16 USD on two mid-size open-source TS repos (the merge stage). The rot stage cost about 0.015 USD a question on one open-source TS repository; the estimate printed before any AI call is the figure to go by.
+- Measured on the pipeline this plugin is ported from: about 12-16 USD on two mid-size open-source TS repos (the merge stage). The rot stage cost about 0.015 USD a question on one open-source TS repository; the estimate printed before any AI call is the figure to go by. The rules stage cost about 0.083 USD a rule (measured on 12 rules) and 0.069 USD a grouping call (4 calls) on one open-source TS repository, where 251 findings gave 106 rules.
 - Recall on those two repos: 23 of 23 known duplicates on each, with the caveat that steps were added after looking at those answers.
 
 ## Safety
 
 - The repository's files and its `.git` are never modified. The merge stage works in a new folder under the system temporary folder (`dry-check-work/merge-*`), outside the repository and outside any git work tree. Each merge worker gets one copy of the repository's files with its own copy of `node_modules` inside, so `./node_modules` paths in the config resolve as in the repository; the disk needed (the size of `node_modules` times `--merge-workers`) is checked before any paid call. Links in `node_modules` that point into `node_modules` or into the repository (pnpm, workspaces) are recreated to point at the same place inside the copy; links that point elsewhere are skipped. After each pair, the files the agent changed are restored from the repository, and a copy whose `node_modules` was changed is copied again and that pair does not count. The folder is removed when the stage ends or is interrupted, and the stage stops if any file of the repository changes while it runs.
-- The copies leave out every `.claude/` folder, `CLAUDE*.md`, `.mcp.json` and `.env*` file at any depth. Every call runs with hooks disabled in a folder outside any git work tree; the merge agent has file tools only, and edits outside its copy are refused.
+- The copies leave out every `.claude/` folder, `CLAUDE*.md`, `.mcp.json`, `.npmrc` and `.env*` file at any depth. Every call runs with hooks disabled in a folder outside any git work tree; the merge agent has file tools only, and edits outside its copy are refused.
+- The rules stage reads one copy of the repository's files, made with the same exclusions and without `node_modules`. Its calls have Read, Grep and Glob only, and the calls that group findings have no tools.
 - Linked files and folders in the repository are not scanned or copied.
-- Every `claude -p` call passes its model and effort explicitly (judge: haiku with the CLI's default effort; merge and rot: sonnet with effort medium), loads only project and local settings, no MCP servers and no slash commands, keeps no session, and runs without auto memory, CLAUDE.md files or inherited `CLAUDE*`/`ANTHROPIC*` environment variables other than those login needs.
+- Every `claude -p` call passes its model and effort explicitly (judge: haiku with the CLI's default effort; merge, rot and rules: sonnet with effort medium), loads only project and local settings, no MCP servers and no slash commands, keeps no session, and runs without auto memory, CLAUDE.md files or inherited `CLAUDE*`/`ANTHROPIC*` environment variables other than those login needs.
 - The cap: every running call reserves its own budget (`--max-budget-usd`, cut to what is left of the cap), and a call that is killed or times out is counted at its full budget. A call can still go past its budget by the cost of its last model turn.
 - The code of the candidate places is sent to Claude through your `claude` CLI.
 

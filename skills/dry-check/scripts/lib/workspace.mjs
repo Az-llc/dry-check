@@ -12,7 +12,7 @@ export const WORK_BASE = join(tmpdir(), "dry-check-work");
 export const RM_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 200 };
 export const DISK_SHARE = 0.8;
 const IO_PARALLEL = 64;
-const SECRET_FILE = /^\.env(\..*)?$/i;
+const SECRET_FILE = /^(\.env.*|\.npmrc$)/i;
 
 const liveDirs = new Set();
 

@@ -53,6 +53,8 @@ export const pairKey = (a, b) => [a, b].sort().join("|");
 
 export const splitLines = (text) => text.split(/\r?\n/);
 
+export const countLines = (text) => splitLines(text).length - (text === "" || text.endsWith("\n") ? 1 : 0);
+
 export function placeReader(root) {
   const files = new Map();
   return (u) => {

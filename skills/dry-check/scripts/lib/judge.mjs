@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { callFailed, claudeArgs, failureText, inRounds, paidCall, pool, writeAgentSettings } from "./claude.mjs";
-import { appendJsonl, pairKey, placeReader, readJson, readJsonl, RUN_ID, splitLoc, writeJson } from "./io.mjs";
+import { askAll, attemptCounts, enterStage, MAX_ATTEMPTS, recordStage, neverGaveUp } from "./ask.mjs";
+import { claudeArgs, writeAgentSettings } from "./claude.mjs";
+import { appendJsonl, pairKey, placeReader, readJson, readJsonl, splitLoc, writeJson } from "./io.mjs";
 import { withWorkDir } from "./workspace.mjs";
 
 export const JUDGE_SYSTEM = "You compare pieces of source code. You output only JSON lines and nothing else.";
@@ -19,8 +20,6 @@ Output exactly one JSON line per item, in the order given, and nothing else:
 
 `;
 export const VERDICTS = ["same", "related", "unrelated"];
-export const MAX_ATTEMPTS = 3;
-export const STOP_AFTER_FAILED_IN_A_ROW = 20;
 const JUDGE_TIMEOUT_MS = 5 * 60 * 1000;
 const JUDGE_CALL_MAX_USD = 0.05;
 
@@ -48,15 +47,6 @@ export function judgeItems(ctx, out) {
   return items;
 }
 
-export function attemptCounts(rows, idOf, run = RUN_ID) {
-  const n = new Map();
-  for (const f of rows) {
-    if (f.final) n.set(idOf(f), Infinity);
-    else if (f.run === run && !f.clamped) n.set(idOf(f), (n.get(idOf(f)) ?? 0) + 1);
-  }
-  return n;
-}
-
 export const judgePrompt = (a, b, text) => `${JUDGE_INSTRUCTION}##### item 1\n--- A (${a})\n${text(a)}\n--- B (${b})\n${text(b)}`;
 
 export function parseVerdicts(result) {
@@ -80,35 +70,32 @@ export function judgeState(ctx, out) {
   const items = judgeItems(ctx, out).map((x) => ({ ...x, hash: textHash(text(x.a), text(x.b)) }));
   const verdicts = new Map();
   for (const v of readJsonl(join(d, "verdicts.jsonl"))) verdicts.set(`${v.key}#${v.hash}`, v);
-  const fails = attemptCounts(readJsonl(join(d, "failures.jsonl")), (f) => `${f.key}#${f.hash}`);
-  const verdictOf = (x) => verdicts.get(`${x.key}#${x.hash}`);
-  const todo = items.filter((x) => !verdictOf(x) && (fails.get(`${x.key}#${x.hash}`) ?? 0) < MAX_ATTEMPTS);
-  return { d, text, items, verdictOf, todo };
+  const idOf = (x) => `${x.key}#${x.hash}`;
+  const failures = readJsonl(join(d, "failures.jsonl"));
+  const fails = attemptCounts(ctx, "judge", failures, idOf);
+  const verdictOf = (x) => verdicts.get(idOf(x));
+  const todo = items.filter((x) => !verdictOf(x) && (fails.get(idOf(x)) ?? 0) < MAX_ATTEMPTS);
+  return { d, text, items, verdictOf, todo, open: neverGaveUp(todo, failures, idOf, idOf) };
 }
 
-export const callOutcome = (r) => ({ run: RUN_ID, ...(r.budgetHit ? (r.clamped ? { clamped: true } : { final: true }) : {}) });
-
 export async function runJudge({ ctx, out, spend, model, effort, workers, estimate }) {
+  enterStage(ctx, "judge");
   const { d, text, items } = judgeState(ctx, out);
-  let failedInARow = 0, aborted = null;
-  await withWorkDir(ctx.root, "judge-", async (cwd) => {
+  const aborted = await withWorkDir(ctx.root, "judge-", async (cwd) => {
+    recordStage(out, "judge");
     const settings = writeAgentSettings(cwd);
-    await inRounds(MAX_ATTEMPTS, () => judgeState(ctx, out).todo, (todo) => pool(todo, workers, async (x) => {
-      if (aborted) return;
-      const r = await paidCall(spend, {
+    return askAll({
+      spend, label: "judge", todoOf: () => judgeState(ctx, out).todo, workers, failuresPath: join(d, "failures.jsonl"), failureId: (x) => ({ key: x.key, hash: x.hash }),
+      callOf: (x) => ({
         stage: "judge", maxUsd: JUDGE_CALL_MAX_USD, typical: estimate, item: x.key, model, effort, cwd, timeoutMs: JUDGE_TIMEOUT_MS,
         args: claudeArgs(model, effort, settings, ["--system-prompt", JUDGE_SYSTEM, "--tools", ""]), prompt: judgePrompt(x.a, x.b, text),
-      });
-      if (!r) return;
-      const v = callFailed(r) ? null : parseVerdicts(r.result).get(1);
-      if (v) {
-        failedInARow = 0;
-        appendJsonl(join(d, "verdicts.jsonl"), { key: x.key, hash: x.hash, a: x.a, b: x.b, verdict: v.verdict, what: v.what ?? null, model, effort });
-      } else {
-        appendJsonl(join(d, "failures.jsonl"), { key: x.key, hash: x.hash, exit: r.code, reply_tail: failureText(r), ...callOutcome(r) });
-        if (!r.budgetHit && ++failedInARow >= STOP_AFTER_FAILED_IN_A_ROW) aborted = `${STOP_AFTER_FAILED_IN_A_ROW} judge calls in a row gave no verdict; last reply: ${failureText(r)}`;
-      }
-    }, spend, () => aborted).then(() => !aborted && !spend.capped && !spend.stopped));
+      }),
+      accept: (x, reply) => {
+        const v = parseVerdicts(reply).get(1);
+        if (v) appendJsonl(join(d, "verdicts.jsonl"), { key: x.key, hash: x.hash, a: x.a, b: x.b, verdict: v.verdict, what: v.what ?? null, model, effort });
+        return Boolean(v);
+      },
+    });
   });
   const after = judgeState(ctx, out);
   const counts = Object.fromEntries(VERDICTS.map((v) => [v, after.items.filter((x) => after.verdictOf(x)?.verdict === v).length]));

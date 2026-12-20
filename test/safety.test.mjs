@@ -17,7 +17,7 @@ const dirLink = (target, path) => symlinkSync(target, path, process.platform ===
 test("agent configuration is recognised at any depth and in any case", () => {
   for (const f of [".claude/settings.json", "pkg/.Claude/settings.local.json", "CLAUDE.md", "src/Claude.local.md", "a/.MCP.json", "x/.claude"]) assert.equal(isAgentConfig(f), true, f);
   for (const f of ["src/claude.ts", "docs/claude-notes.txt", "src/mcp.json"]) assert.equal(isAgentConfig(f), false, f);
-  assert.equal(copyable("app/.env.local"), false);
+  for (const f of [".env", "app/.env.local", ".envrc", "app/.env_local", ".env-prod", "app/.npmrc"]) assert.equal(copyable(f), false, f);
   assert.equal(copyable("src/env.ts"), true);
 });
 

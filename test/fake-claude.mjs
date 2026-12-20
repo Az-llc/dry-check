@@ -4,21 +4,24 @@ import { join } from "node:path";
 const args = process.argv.slice(2);
 const prompt = readFileSync(0, "utf8");
 const cost = Number(process.env.FAKE_CLAUDE_COST ?? "0.01");
-const kind = args.includes("--system-prompt") ? "judge" : args.includes("--permission-mode") ? (prompt.startsWith("Earlier you were given") ? "fix" : "merge") : "rot";
+const kind = args.includes("--system-prompt") ? "judge" : args.includes("acceptEdits") ? (prompt.startsWith("Earlier you were given") ? "fix" : "merge")
+  : prompt.includes('{"groups":') ? "group" : prompt.includes('{"verdict":') ? "check" : "rot";
 const claudeVars = Object.keys(process.env).filter((k) => /^(CLAUDE|ANTHROPIC)/i.test(k)).sort();
-const agentFiles = [];
+const agentFiles = [], envFiles = [];
 const walk = (dir, rel) => {
   for (const d of readdirSync(dir, { withFileTypes: true })) {
     const r = rel ? `${rel}/${d.name}` : d.name;
     if (/^(\.claude|claude.*\.md|\.mcp\.json)$/i.test(d.name)) agentFiles.push(r);
+    if (/^\.env/i.test(d.name)) envFiles.push(r);
     if (d.isDirectory() && d.name !== "node_modules") walk(join(dir, d.name), r);
   }
 };
-if (kind !== "judge" && kind !== "rot") walk(process.cwd(), "");
+if (["merge", "fix", "check"].includes(kind)) walk(process.cwd(), "");
 const nodeModules = existsSync(join(process.cwd(), "node_modules", "typescript", "package.json"));
+const hasSource = existsSync(join(process.cwd(), "src", "orders.ts"));
 const settingsAt = args.indexOf("--settings");
 const hooksDisabled = settingsAt >= 0 && JSON.parse(readFileSync(args[settingsAt + 1], "utf8")).disableAllHooks === true;
-if (process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ kind, args, cwd: process.cwd(), claudeVars, agentFiles, nodeModules, hooksDisabled }) + "\n");
+if (process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ kind, args, cwd: process.cwd(), claudeVars, agentFiles, envFiles, nodeModules, hasSource, hooksDisabled }) + "\n");
 
 const counter = process.env.FAKE_COUNTER;
 const nth = counter ? Number(existsSync(counter) ? readFileSync(counter, "utf8") : "0") + 1 : 0;
@@ -35,6 +38,8 @@ const constants = mentions(process.env.FAKE_SAME ?? "src/orders.ts:6-6|src/invoi
 
 if (process.env.FAKE_BUDGET_HIT && kind === "judge" && mentions(process.env.FAKE_BUDGET_HIT)) {
   process.stdout.write(JSON.stringify({ type: "result", subtype: "error_max_budget_usd", is_error: true, errors: ["Reached maximum budget"], total_cost_usd: cost }));
+} else if (process.env.FAKE_NO_ANSWER?.startsWith(`${kind}:`) && prompt.includes(process.env.FAKE_NO_ANSWER.slice(kind.length + 1))) {
+  reply("no idea");
 } else if (kind === "judge") {
   reply(JSON.stringify({ id: 1, verdict: planted ? "related" : constants ? "same" : "unrelated", what: planted ? "order total rule" : constants ? "retry limit" : "" }));
 } else if (kind === "merge") {
@@ -55,6 +60,15 @@ if (process.env.FAKE_BUDGET_HIT && kind === "judge" && mentions(process.env.FAKE
   }
   reply(JSON.stringify({ merged: false, shared: "", why: "cannot fix" }));
 } else if (kind === "rot") {
-  if (/retry limit/.test(prompt)) reply(JSON.stringify({ keep: false, drop_reason: "external-spec", rule: "retry limit", reason: "fixed by the server", breaks: "", risk: "low", must_change: [] }));
-  else reply(`Reasoning.\n${JSON.stringify({ keep: true, drop_reason: "", rule: "order total with member discount and tax", reason: "two totals must agree", breaks: "invoices and orders disagree on the amount", risk: "high", must_change: ["P1", "P2"] })}`);
+  if (/retry limit/.test(prompt) && !process.env.FAKE_KEEP_ALL) reply(JSON.stringify({ keep: false, drop_reason: "external-spec", rule: "retry limit", reason: "fixed by the server", breaks: "", risk: "low", must_change: [] }));
+  else reply(`Reasoning.\n${JSON.stringify({ keep: true, drop_reason: "", rule: /retry limit/.test(prompt) ? "retry limit" : "order total with member discount and tax", reason: "two totals must agree", breaks: "invoices and orders disagree on the amount", risk: "high", must_change: ["P1", "P2"] })}`);
+} else if (kind === "group") {
+  if (process.env.FAKE_GROUP_FAIL) reply("no idea");
+  else reply(JSON.stringify({ groups: [...prompt.matchAll(/^(F\d+) \| /gm)].map((m) => [m[1]]) }));
+} else if (kind === "check") {
+  const places = [...prompt.matchAll(/^### P\d+ (.+)$/gm)].map((m) => m[1]);
+  const diverged = process.env.FAKE_DIVERGED ? [{ places, difference: "rounding", scenario: "a member order", visible: true }] : [];
+  if (process.env.FAKE_CHECK_FAIL) reply("no idea");
+  else if (/^- retry limit$/m.test(prompt)) reply(JSON.stringify({ verdict: "type-checked", rule: "retry limit", reason: "typed", breaks: "", risk: "low", places: [], diverged: [] }));
+  else reply(`Checked.\n${JSON.stringify({ verdict: "hazard", rule: "order total", reason: "two copies", breaks: "totals disagree", risk: "high", places, diverged })}`);
 }
