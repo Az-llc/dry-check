@@ -6,12 +6,12 @@ import { mergeState } from "./merge.mjs";
 import { rotState } from "./rot.mjs";
 import { CLUSTER_STAGE, keptFindings, projectedClusterCalls, rulesState, VERIFY_MATCH } from "./rules.mjs";
 
-export const USD_PER_CALL = { judge: 0.0015, merge: 0.05, rot: 0.015, rules: 0.083, [CLUSTER_STAGE]: 0.069 };
+export const USD_PER_CALL = { judge: 0.0015, merge: 0.05, rot: 0.015, rules: 0.133, [CLUSTER_STAGE]: 0.069 };
 export const PRICE_BASIS = {
   judge: "measured: 0.0013-0.0015 USD a pair on earlier runs (haiku, one pair a call)",
   merge: "measured: 0.04-0.053 USD a pair, fix rounds included, on two mid-size open-source TS repositories (sonnet, medium)",
   rot: "measured: 0.015 USD a question on one open-source TS repository (sonnet, medium)",
-  rules: "measured before version 0.3.0, when the check read neither tests nor history: 0.083 USD a rule, on 12 rules of one open-source TS repository (sonnet, medium); expect more now",
+  rules: "measured with version 0.3.0: 0.133 USD a rule, on 106 rules of one open-source TS repository (sonnet, medium)",
   [CLUSTER_STAGE]: "measured: 0.069 USD a call, on 4 calls for one open-source TS repository (sonnet, medium)",
 };
 export const PROJECTION = { sameShare: 0.31, relatedFamilyShare: 0.49, realShareOfMerged: 0.29, pairsPerGroup: 1.1, keptShareOfRot: 251 / 449, rulesPerFinding: 106 / 251 };

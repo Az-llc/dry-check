@@ -58,7 +58,7 @@ node skills/dry-check/scripts/dry-check.mjs --help
 
 ## Cost and accuracy
 
-- Measured on the pipeline this plugin is ported from: about 12-16 USD on two mid-size open-source TS repos (the merge stage). The rot stage cost about 0.015 USD a question on one open-source TS repository; the estimate printed before any AI call is the figure to go by. The rules stage cost about 0.083 USD a rule (measured on 12 rules, before it read tests and history; expect more now) and 0.069 USD a grouping call (4 calls) on one open-source TS repository, where 251 findings gave 106 rules.
+- Measured on the pipeline this plugin is ported from: about 12-16 USD on two mid-size open-source TS repos (the merge stage). The rot stage cost about 0.015 USD a question on one open-source TS repository; the estimate printed before any AI call is the figure to go by. The rules stage cost about 0.133 USD a rule (measured on 106 rules) and 0.069 USD a grouping call (4 calls) on one open-source TS repository, where 251 findings gave 106 rules.
 - Recall on those two repos: 23 of 23 known duplicates on each, with the caveat that steps were added after looking at those answers.
 
 ## Safety
