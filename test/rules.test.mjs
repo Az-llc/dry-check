@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { isInside } from "../skills/dry-check/scripts/lib/files.mjs";
+import { askAll } from "../skills/dry-check/scripts/lib/ask.mjs";
+import { Spend } from "../skills/dry-check/scripts/lib/claude.mjs";
+import { gitInvocation, isInside } from "../skills/dry-check/scripts/lib/files.mjs";
 import { compareRules } from "../skills/dry-check/scripts/lib/report.mjs";
-import { clusterPlan, mergeRanges, parseGroups, parseVerify, settleGroups, validPlaces } from "../skills/dry-check/scripts/lib/rules.mjs";
+import { freeName, gitVersionOk, historyBuilder, clusterPlan, VERIFY_MATCH, mergeRanges, parseGroups, parseVerify, settleGroups, validPlaces } from "../skills/dry-check/scripts/lib/rules.mjs";
 import { contentSnapshot, FAKE_CLAUDE, makeFixture, NO_TS, readLines, runCli, typescriptDir } from "./helpers.mjs";
 
 const needsTs = { skip: !typescriptDir() && NO_TS };
@@ -67,19 +72,20 @@ test("places: overlapping and adjacent ranges of a file merge; places that do no
 test("check replies: a hazard needs two existing places, and a divergence needs a place, a difference and a scenario", () => {
   const lines = () => 10;
   const reply = (x) => JSON.stringify({ verdict: "hazard", rule: "r", reason: "", breaks: "b", risk: "medium", places: ["a.ts:1-2", "b.ts:1-2"], diverged: [], ...x });
-  const good = { places: ["a.ts:1-1", "b.ts:1-1"], difference: "|| against ??", scenario: "an empty value", visible: true };
+  const good = { places: ["a.ts:1-1", "b.ts:1-1"], difference: "|| against ??", scenario: "an empty value" };
   const x = parseVerify(reply({ diverged: [good, { ...good, scenario: "" }, { ...good, places: ["a.ts:90-91"] }, null] }), lines);
-  assert.deepEqual([x.diverged.length, x.diverged_rejected, x.diverged[0].visible], [1, 3, true]);
+  assert.deepEqual([x.diverged.length, x.diverged_rejected, x.risk], [1, 3, "medium"]);
+  assert.equal(parseVerify(reply({ risk: "low" }), lines).risk, "medium", "a hazard has no low risk");
   assert.equal(parseVerify(reply({ places: ["a.ts:1-2", "b.ts:50-60"] }), lines), null);
   assert.equal(parseVerify(reply({ verdict: "maybe" }), lines), null);
   const wiring = parseVerify(reply({ verdict: "wiring", diverged: [good] }), lines);
   assert.deepEqual([wiring.places, wiring.diverged], [[], []]);
 });
 
-test("report order: visible divergence, then any other divergence, then risk", () => {
-  const rule = (name, risk, visible) => ({ name, risk, places: [{ file: `${name}.ts`, start: 1 }], diverged: visible === undefined ? [] : [{ visible }] });
-  const sorted = [rule("a", "high"), rule("b", "low", false), rule("c", "low", true), rule("d", "medium", true), rule("e", "medium")].sort(compareRules);
-  assert.deepEqual(sorted.map((r) => r.name), ["d", "c", "b", "a", "e"]);
+test("report order: divergence first, then risk", () => {
+  const rule = (name, risk, differs) => ({ name, risk, places: [{ file: `${name}.ts`, start: 1 }], diverged: differs ? [{}] : [] });
+  const sorted = [rule("a", "high"), rule("c", "medium", true), rule("d", "high", true), rule("e", "medium")].sort(compareRules);
+  assert.deepEqual(sorted.map((r) => r.name), ["d", "c", "a", "e"]);
 });
 
 test("rules stage: one entry per hazard, read-only calls in a copy, and no new call on a rerun", needsTs, inFixture(({ cli, calls, repo, out, tmp }) => {
@@ -99,8 +105,8 @@ test("rules stage: one entry per hazard, read-only calls in a copy, and no new c
     assert.deepEqual([c.agentFiles, c.envFiles, c.nodeModules, c.hasSource], [[], [], false, true]);
   }
   const { summary, rules } = report(out);
-  assert.deepEqual([summary.rules.state, summary.rules.rules, summary.rules.hazards, summary.rules.diverged, summary.rules.diverged_visible, summary.rules.findings], ["complete", 2, 1, 1, 1, 2]);
-  assert.deepEqual(summary.rules.dropped, { "type-checked": 1 });
+  assert.deepEqual([summary.rules.state, summary.rules.rules, summary.rules.hazards, summary.rules.diverged, summary.rules.findings], ["complete", 2, 1, 1, 2]);
+  assert.deepEqual(summary.rules.dropped, { "tests-catch": 1 });
   assert.equal(summary.rules.hazards_per_10k_lines, Math.round(100000 / summary.rules.source_lines) / 10);
   assert.equal(rules[0].evidence, "merge");
   assert.equal(rules[0].places.length, 2);
@@ -254,6 +260,160 @@ test("a rules status without a model falls back to the default model", needsTs, 
   writeFileSync(path, JSON.stringify(rest));
   assert.equal(cli(["report"]).summary.rules.state, "complete");
   assert.equal(cli(["estimate"]).stages.rules.calls, 0);
+}));
+
+const noGit = spawnSync("git", ["--version"]).status !== 0 && "git is not installed";
+const gitIn = (cwd, ...args) => {
+  const p = spawnSync("git", ["-c", "core.autocrlf=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8" });
+  assert.equal(p.status, 0, p.stderr);
+};
+
+test("each check call gets the history of its places in the work copy; outside git there is none", { skip: (!typescriptDir() && NO_TS) || noGit }, inFixture(({ cli, calls, repo }) => {
+  writeFileSync(join(repo, ".gitignore"), "node_modules/\n");
+  gitIn(repo, "init", "-q");
+  gitIn(repo, "add", "-A");
+  gitIn(repo, "commit", "-q", "-m", "Add orders and invoices");
+  const orders = join(repo, "src", "orders.ts");
+  writeFileSync(orders, readFileSync(orders, "utf8").replace("subtotal * 0.05", "subtotal * 0.06"));
+  gitIn(repo, "commit", "-q", "-am", "Raise the member discount in orders only");
+  cli(["scan"]);
+  cli(["run", "--max-usd", "20"]);
+  const checks = calls("check");
+  assert.equal(checks.length, 2);
+  for (const c of checks) {
+    assert.ok(c.history, "a history file is named in the prompt and exists in the copy");
+    assert.equal(c.history.match(/^## src\//gm).length, 2);
+  }
+  assert.ok(checks.some((c) => /Raise the member discount in orders only/.test(c.history) && /-.*subtotal \* 0\.05/.test(c.history) && /\+.*subtotal \* 0\.06/.test(c.history)));
+}));
+
+test("history: none outside git, literal bracketed paths, CRLF checkouts count as unchanged, edited files get no history", { skip: noGit }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dry-check-history-"));
+  try {
+    assert.equal(await historyBuilder(dir)(["a.ts:1-2"]), null);
+    const file = join(dir, "src", "app", "[id]", "route.ts");
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(join(dir, "src", "app", "x.ts"), "other\n");
+    writeFileSync(file, "export const a = 1;\nexport const b = 2;\n");
+    gitIn(dir, "init", "-q");
+    gitIn(dir, "add", "-A");
+    gitIn(dir, "commit", "-q", "-m", "Add the route");
+    const place = "src/app/[id]/route.ts:1-2";
+    const plain = await historyBuilder(dir)([place]);
+    assert.match(plain, /^- \w+ \S+ Add the route$/m);
+    writeFileSync(file, "export const a = 1;\r\nexport const b = 2;\r\n");
+    assert.match(await historyBuilder(dir)([place]), /Add the route/);
+    assert.equal(await historyBuilder(dir)([place], () => true), null, "a stopping stage gets no history");
+    writeFileSync(file, "export const a = 9;\nexport const b = 2;\n");
+    assert.equal(await historyBuilder(dir)([place]), null, "the only place has uncommitted changes");
+    assert.match(await historyBuilder(dir)([place, "src/app/x.ts:1-1"]), /uncommitted changes; history not shown/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the version gate needs git 2.38 or later", () => {
+  assert.deepEqual(["git version 2.52.0.windows.1", "git version 2.38.0", "git version 2.37.9", "git version 1.99", ""].map(gitVersionOk), [true, true, false, false, false]);
+});
+
+test("prices and budgets of check calls average only calls of the current question shape", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dry-check-ledger-"));
+  try {
+    const path = join(dir, "ai-calls.jsonl");
+    writeFileSync(path, [{ stage: "rules", cost: 0.5 }, { stage: "rules", cost: 0.1, ...VERIFY_MATCH }].map((r) => JSON.stringify(r)).join("\n"));
+    const spend = new Spend(path, Infinity);
+    assert.deepEqual([spend.typical("rules", 9, VERIFY_MATCH), spend.typical("rules", 9)], [0.1, 0.3]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("git runs without a pager, network transports, lazy fetch, fsmonitor or external diff", () => {
+  const g = gitInvocation(["log"], { PATH: "x" });
+  assert.equal(g.args[0], "--no-pager");
+  for (const c of ["protocol.allow=never", "core.fsmonitor=false", "diff.external="]) assert.ok(g.args.some((a, i) => a === c && g.args[i - 1] === "-c"), c);
+  assert.deepEqual([g.env.GIT_NO_LAZY_FETCH, g.env.GIT_PROTOCOL_FROM_USER, g.env.GIT_ALLOW_PROTOCOL, g.env.GIT_OPTIONAL_LOCKS, g.env.GIT_LITERAL_PATHSPECS, g.env.PATH, g.args.at(-1)], ["1", "0", "", "0", "1", "x", "log"]);
+});
+
+test("after the failure streak aborts, a worker still waiting for its prompt starts no paid call", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dry-abort-"));
+  const saved = { bin: process.env.DRY_CHECK_CLAUDE_BIN, log: process.env.FAKE_CLAUDE_LOG };
+  const log = join(tmp, "calls.jsonl"), failuresPath = join(tmp, "failures.jsonl");
+  process.env.DRY_CHECK_CLAUDE_BIN = FAKE_CLAUDE;
+  process.env.FAKE_CLAUDE_LOG = log;
+  try {
+    const afterAbort = new Promise((resolve) => {
+      const t = setInterval(() => {
+        if (readLines(failuresPath).length >= 20) {
+          clearInterval(t);
+          resolve("late");
+        }
+      }, 20);
+    });
+    const items = ["late", ...Array.from({ length: 30 }, (_, i) => `x${i}`)];
+    const spend = new Spend(join(tmp, "ledger.jsonl"), 100);
+    const aborted = await askAll({
+      spend, label: "test", rounds: 1, todoOf: () => items, workers: 2, failuresPath, failureId: (x) => ({ key: x }), accept: () => false,
+      callOf: (x) => ({ stage: "rot", maxUsd: 1, typical: 0.01, item: x, args: [], cwd: tmp, timeoutMs: 30000, prompt: x === "late" ? afterAbort : x }),
+    });
+    assert.ok(aborted);
+    assert.equal(readLines(log).length, 20);
+  } finally {
+    for (const [k, v] of [["DRY_CHECK_CLAUDE_BIN", saved.bin], ["FAKE_CLAUDE_LOG", saved.log]]) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("the history of a partial clone never fetches missing objects from its promisor", { skip: noGit }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dry-check-partial-"));
+  try {
+    const origin = join(dir, "origin"), clone = join(dir, "clone");
+    mkdirSync(join(origin, "src"), { recursive: true });
+    gitIn(origin, "init", "-q");
+    gitIn(origin, "config", "uploadpack.allowFilter", "true");
+    writeFileSync(join(origin, "src", "a.ts"), "export const a = 1;\nexport const b = 2;\n");
+    gitIn(origin, "add", "-A");
+    gitIn(origin, "commit", "-q", "-m", "first");
+    writeFileSync(join(origin, "src", "a.ts"), "export const a = 3;\nexport const b = 2;\n");
+    gitIn(origin, "commit", "-q", "-am", "second");
+    gitIn(dir, "clone", "-q", "--filter=blob:none", "--no-local", pathToFileURL(origin).href, clone);
+    const missing = () => spawnSync("git", ["rev-list", "--objects", "--all", "--missing=print"], { cwd: clone, encoding: "utf8", env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } }).stdout.split("\n").filter((l) => l.startsWith("?")).length;
+    const before = missing();
+    assert.ok(before > 0, "the clone lacks the blob of the first commit");
+    const h = await historyBuilder(clone)(["src/a.ts:1-2"]);
+    assert.equal(missing(), before, "no object was fetched");
+    assert.equal(h, null, "without the missing blobs there is no history to show");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the history folder gets a name no entry of the copy has, in any letter case", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dry-check-names-"));
+  try {
+    assert.equal(freeName(dir, ".dry-check-history"), ".dry-check-history");
+    mkdirSync(join(dir, ".Dry-Check-History"));
+    writeFileSync(join(dir, ".dry-check-history-2"), "");
+    assert.equal(freeName(dir, ".dry-check-history"), ".dry-check-history-3");
+    assert.equal(freeName(join(dir, "not", "made"), ".dry-check-history"), ".dry-check-history");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("check results and failures written before 0.3.0, without a shape, are not reused", needsTs, inFixture(({ cli, calls, out }) => {
+  cli(["run", "--max-usd", "20"]);
+  const results = join(out, "rules", "results.jsonl"), failures = join(out, "rules", "failures.jsonl");
+  const old = readLines(results).map(({ shape, ...r }) => r);
+  writeFileSync(results, old.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  writeFileSync(failures, old.map((r) => JSON.stringify({ key: r.key, model: r.model, final: true })).join("\n") + "\n");
+  const n = calls("check").length;
+  assert.equal(cli(["estimate"]).stages.rules.check_calls, 2);
+  cli(["run", "--max-usd", "20"]);
+  assert.equal(calls("check").length, n + 2);
 }));
 
 for (const groups of ["related", "same,related"]) {

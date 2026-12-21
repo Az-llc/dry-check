@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { UserError } from "./io.mjs";
+import { runProcess } from "./procs.mjs";
 
 export const CODE_EXT = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 export const DEFAULT_TESTS = ".test.,.spec.,/test/,/tests/,__tests__,__mocks__,/fixtures/";
@@ -37,10 +38,25 @@ export const comparePaths = (a, b) => {
   return x.length - y.length;
 };
 
-export const gitEnv = () => ({ ...process.env, GIT_OPTIONAL_LOCKS: "0" });
+export function gitInvocation(args, base = process.env) {
+  return {
+    args: ["--no-pager", "-c", "core.fsmonitor=false", "-c", "diff.external=", "-c", "log.showSignature=false", "-c", "protocol.allow=never", ...args],
+    env: { ...base, GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1", GIT_PROTOCOL_FROM_USER: "0", GIT_ALLOW_PROTOCOL: "", GIT_LITERAL_PATHSPECS: "1" },
+  };
+}
+
+export const runGit = (cwd, args, options = {}) => {
+  const g = gitInvocation(args);
+  return spawnSync("git", g.args, { cwd, encoding: "utf8", env: g.env, ...options });
+};
+
+export const runGitAsync = (cwd, args, timeoutMs) => {
+  const g = gitInvocation(args);
+  return runProcess("git", g.args, { cwd, env: g.env, timeoutMs });
+};
 
 export function isGitWorkTree(root) {
-  const p = spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: root, encoding: "utf8", env: gitEnv() });
+  const p = runGit(root, ["rev-parse", "--is-inside-work-tree"]);
   return p.status === 0 && p.stdout.trim() === "true";
 }
 
@@ -50,7 +66,7 @@ export function isInside(parent, child) {
 }
 
 function gitFiles(root) {
-  const p = spawnSync("git", ["ls-files", "-co", "--exclude-standard", "-z"], { cwd: root, encoding: "utf8", env: gitEnv(), maxBuffer: 1 << 30 });
+  const p = runGit(root, ["ls-files", "-co", "--exclude-standard", "-z"], { maxBuffer: 1 << 30 });
   if (p.status !== 0) throw new UserError(`git ls-files failed in ${root}: ${p.stderr}`);
   return [...new Set(p.stdout.split("\0").filter(Boolean))];
 }

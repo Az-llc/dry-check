@@ -111,16 +111,20 @@ export class Spend {
     this.waiters = [];
   }
 
-  typical(stage, fallback) {
-    const own = this.rows.filter((r) => r.stage === stage && !r.failed && !r.estimated && r.cost > 0);
+  answered(stage, match = {}) {
+    return this.rows.filter((r) => r.stage === stage && !r.failed && !r.estimated && r.cost > 0 && Object.entries(match).every(([k, v]) => r[k] === v));
+  }
+
+  typical(stage, fallback, match) {
+    const own = this.answered(stage, match);
     return own.length ? own.reduce((a, r) => a + r.cost, 0) / own.length : fallback;
   }
 
-  async take(stage, { maxUsd, typical }) {
+  async take(stage, { maxUsd, typical, match }, halted = () => false) {
     for (;;) {
-      if (this.capped || this.stopped) return null;
+      if (this.capped || this.stopped || halted()) return null;
       const free = this.cap - this.spent - this.reserved;
-      const need = Math.min(maxUsd, 2 * this.typical(stage, typical));
+      const need = Math.min(maxUsd, 2 * this.typical(stage, typical, match));
       if (free >= need) {
         const lease = { stage, budget: Math.min(maxUsd, free), clamped: free < maxUsd };
         this.reserved += lease.budget;
@@ -159,14 +163,15 @@ export class Spend {
 
 const NOT_RUN = { json: {}, stdout: "", stderr: "", code: null, timedOut: false, spawnError: "not started", cost: 0, result: "" };
 
-export async function paidCall(spend, { stage, maxUsd, typical, item, model, effort, args, prompt, cwd, timeoutMs }) {
-  const lease = await spend.take(stage, { maxUsd, typical });
+export async function paidCall(spend, { stage, maxUsd, typical, match = {}, item, model, effort, args, prompt, cwd, timeoutMs }, halted = () => false) {
+  const text = await prompt;
+  const lease = await spend.take(stage, { maxUsd, typical, match }, halted);
   if (!lease) return null;
   let r = NOT_RUN;
   try {
-    r = await runClaude({ args: [...args, "--max-budget-usd", lease.budget.toFixed(4)], prompt, cwd, timeoutMs });
+    r = await runClaude({ args: [...args, "--max-budget-usd", lease.budget.toFixed(4)], prompt: text, cwd, timeoutMs });
   } finally {
-    spend.settle(lease, { item, model, effort }, r);
+    spend.settle(lease, { item, model, effort, ...match }, r);
   }
   return { ...r, budgetHit: r.json.subtype === BUDGET_HIT, clamped: lease.clamped };
 }

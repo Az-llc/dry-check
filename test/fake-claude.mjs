@@ -19,9 +19,11 @@ const walk = (dir, rel) => {
 if (["merge", "fix", "check"].includes(kind)) walk(process.cwd(), "");
 const nodeModules = existsSync(join(process.cwd(), "node_modules", "typescript", "package.json"));
 const hasSource = existsSync(join(process.cwd(), "src", "orders.ts"));
+const historyPath = /are in (\.dry-check-history(?:-\d+)?\/\S+\.md)\./.exec(prompt)?.[1];
+const history = kind === "check" && historyPath ? readFileSync(join(process.cwd(), historyPath), "utf8") : null;
 const settingsAt = args.indexOf("--settings");
 const hooksDisabled = settingsAt >= 0 && JSON.parse(readFileSync(args[settingsAt + 1], "utf8")).disableAllHooks === true;
-if (process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ kind, args, cwd: process.cwd(), claudeVars, agentFiles, envFiles, nodeModules, hasSource, hooksDisabled }) + "\n");
+if (process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ kind, args, cwd: process.cwd(), claudeVars, agentFiles, envFiles, nodeModules, hasSource, hooksDisabled, history }) + "\n");
 
 const counter = process.env.FAKE_COUNTER;
 const nth = counter ? Number(existsSync(counter) ? readFileSync(counter, "utf8") : "0") + 1 : 0;
@@ -67,8 +69,8 @@ if (process.env.FAKE_BUDGET_HIT && kind === "judge" && mentions(process.env.FAKE
   else reply(JSON.stringify({ groups: [...prompt.matchAll(/^(F\d+) \| /gm)].map((m) => [m[1]]) }));
 } else if (kind === "check") {
   const places = [...prompt.matchAll(/^### P\d+ (.+)$/gm)].map((m) => m[1]);
-  const diverged = process.env.FAKE_DIVERGED ? [{ places, difference: "rounding", scenario: "a member order", visible: true }] : [];
+  const diverged = process.env.FAKE_DIVERGED ? [{ places, difference: "rounding", scenario: "a member order" }] : [];
   if (process.env.FAKE_CHECK_FAIL) reply("no idea");
-  else if (/^- retry limit$/m.test(prompt)) reply(JSON.stringify({ verdict: "type-checked", rule: "retry limit", reason: "typed", breaks: "", risk: "low", places: [], diverged: [] }));
+  else if (/^- retry limit$/m.test(prompt)) reply(JSON.stringify({ verdict: "tests-catch", rule: "retry limit", reason: "a test pins it", breaks: "", risk: "", places: [], diverged: [] }));
   else reply(`Checked.\n${JSON.stringify({ verdict: "hazard", rule: "order total", reason: "two copies", breaks: "totals disagree", risk: "high", places, diverged })}`);
 }

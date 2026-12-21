@@ -32,9 +32,10 @@ export const callOutcome = (r) => ({ run: RUN_ID, ...(r.budgetHit ? (r.clamped ?
 
 export async function askAll({ spend, label, rounds = MAX_ATTEMPTS, todoOf, workers, callOf, accept, failuresPath, failureId }) {
   let failedInARow = 0, aborted = null;
+  const halted = () => Boolean(aborted) || spend.capped || spend.stopped;
   await inRounds(rounds, todoOf, (todo) => pool(todo, workers, async (x) => {
     if (aborted) return;
-    const r = await paidCall(spend, callOf(x));
+    const r = await paidCall(spend, callOf(x, halted), halted);
     if (!r) return;
     if (!callFailed(r) && accept(x, r.result)) {
       failedInARow = 0;

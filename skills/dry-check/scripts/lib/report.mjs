@@ -19,8 +19,7 @@ const listCounts = (o) => Object.entries(o).map(([k, v]) => `${k} ${v}`).join(",
 const placeObject = (p) => { const [file, start, end] = splitLoc(p); return { file, start, end }; };
 const placeText = (p) => `\`${p.file}:${p.start}\` (lines ${p.start}-${p.end})`;
 
-const isVisible = (r) => r.diverged.some((d) => d.visible);
-const divergenceOrder = (r) => (isVisible(r) ? 0 : r.diverged.length ? 1 : 2);
+const divergenceOrder = (r) => (r.diverged.length ? 0 : 1);
 
 export function compareRules(x, y) {
   const [p, q] = [x.places[0], y.places[0]];
@@ -48,7 +47,7 @@ function rulesNotice(s, st) {
     : st.judgeOpen || st.rotOpen ? `has not finished: ${st.judgeOpen} pairs of the judge stage and ${st.rotOpen} groups of the rot stage have no answer yet`
     : s.rules === null ? "has not finished: the findings are not grouped yet"
       : `has not finished: ${s.answered} of ${s.rules} rules are checked`;
-  return `**The rules stage ${why}.** The findings below are not grouped: several can describe one rule, so their number is not the number of rules, and some may be names the type checker already protects or the two ends of one thing.`;
+  return `**The rules stage ${why}.** The findings below are not grouped: several can describe one rule, so their number is not the number of rules, and some may be caught by the tests or the type checker, cause no harm users can see, differ on purpose, or be the two ends of one thing.`;
 }
 
 const hazardHead = (x) => [`## ${x.rank}. ${x.rule || "(no rule named)"}`, ""];
@@ -56,9 +55,9 @@ const hazardBody = (x) => [`- Risk: ${x.risk}`, `- What breaks if only one place
 const hazardEnd = (x) => [...(x.patches.length ? [`- Example merge patch: \`merge/${x.patches[0]}\``] : []), ""];
 
 function ruleLines(r) {
-  const diverged = r.diverged.flatMap((d) => [`  - ${d.visible ? "Visible to users" : "Internal"}: ${d.difference}`, `    - When: ${d.scenario}`, `    - At: ${d.places.map(placeText).join(", ")}`]);
+  const diverged = r.diverged.flatMap((d) => [`  - ${d.difference}`, `    - When: ${d.scenario}`, `    - At: ${d.places.map(placeText).join(", ")}`]);
   return [
-    ...hazardHead(r), ...(diverged.length ? [`- Copies that already differ (${DIVERGED_NOTE}):`, ...diverged] : []), ...hazardBody(r),
+    ...hazardHead(r), ...(diverged.length ? [`- Copies that already differ in a way users can see (${DIVERGED_NOTE}):`, ...diverged] : []), ...hazardBody(r),
     "- Places that must change together:", ...r.places.map((p) => `  - ${placeText(p)}`), ...hazardEnd(r),
   ];
 }
@@ -92,7 +91,7 @@ export function buildReport({ ctx, out, mergeGroups, checkLabel, spentByStage, r
   const ruleSummary = {
     state: !rulesRan ? "not-run" : st.complete ? "complete" : "partial",
     findings: st.findings.length, rules: st.groups?.length ?? null, answered: answered.length, hazards: rules.length,
-    diverged: rules.filter((r) => r.diverged.length).length, diverged_visible: rules.filter(isVisible).length,
+    diverged: rules.filter((r) => r.diverged.length).length,
     dropped: countBy(answered.map(({ r }) => r.verdict).filter((v) => v !== "hazard")), diverged_rejected: answered.reduce((n, { r }) => n + r.diverged_rejected, 0),
     unsettled: st.groups ? st.todo.length : null, gave_up: st.groups ? st.groups.length - answered.length - st.todo.length : 0, findings_not_grouped: st.plan.gaveUp.reduce((n, q) => n + q.items.length, 0),
     source_lines: lines, hazards_per_10k_lines: rulesRan && st.complete && lines ? round((rules.length * 10000) / lines, 1) : null,
@@ -110,7 +109,7 @@ export function buildReport({ ctx, out, mergeGroups, checkLabel, spentByStage, r
   if (notice) md.push(notice, "");
   else {
     md.push(
-      `Of ${s.rules} distinct rules, ${s.hazards} are hazards. Copies of ${s.diverged} hazards already differ, ${s.diverged_visible} of them in a way users can see (${DIVERGED_NOTE}).`,
+      `Of ${s.rules} distinct rules, ${s.hazards} are hazards. Copies of ${s.diverged} hazards already differ in a way users can see (${DIVERGED_NOTE}).`,
       `Dropped rules: ${listCounts(s.dropped) || "none"}.${s.gave_up ? ` No answer after ${MAX_ATTEMPTS} tries: ${s.gave_up}.` : ""}`,
       `Findings before grouping: ${s.findings}.${s.findings_not_grouped ? ` The call that groups them gave no answer for ${s.findings_not_grouped}, so one rule can appear more than once.` : ""}`,
       `Hazards per 10,000 lines of scanned source: ${s.hazards_per_10k_lines ?? "not available"} (${lines} lines, without tests and declaration files).`,

@@ -233,7 +233,7 @@ export async function runMerge({ ctx, out, spend, checker, plan, groups, model, 
         const call = (prompt) => paidCall(spend, {
           stage: "merge", maxUsd: AGENT_CALL_MAX_USD, typical: estimate, item: x.key, model, effort, cwd: s.dir, timeoutMs: AGENT_TIMEOUT_MS, prompt,
           args: claudeArgs(model, effort, settings, ["--tools", AGENT_TOOLS, "--permission-mode", "acceptEdits"]),
-        });
+        }, stopping);
         const calls = [];
         const callNotes = () => calls.map((c) => ({ failed: callFailed(c), budget_hit: c.budgetHit, reply_tail: lastJson(c.result) ? "" : failureText(c) }));
         const answered = (r) => {

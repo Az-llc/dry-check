@@ -1,10 +1,9 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statfsSync } from "node:fs";
 import { copyFile, lstat, mkdir, readdir, realpath, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { gitEnv, isAgentConfig, isGitWorkTree, isInside, listFiles, statHash } from "./files.mjs";
+import { isAgentConfig, isGitWorkTree, isInside, listFiles, runGit, statHash } from "./files.mjs";
 import { UserError } from "./io.mjs";
 import { killAllChildren } from "./procs.mjs";
 
@@ -162,6 +161,6 @@ export function freeBytes(dir) {
 }
 
 export function treeFingerprint(root) {
-  const head = isGitWorkTree(root) ? spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", env: gitEnv() }).stdout ?? "" : "";
+  const head = isGitWorkTree(root) ? runGit(root, ["rev-parse", "HEAD"]).stdout ?? "" : "";
   return statHash(root, listFiles(root).files, head);
 }
