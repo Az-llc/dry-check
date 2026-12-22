@@ -3,20 +3,20 @@ import { Spend } from "./claude.mjs";
 import { readJson, round, splitLoc } from "./io.mjs";
 import { judgeState } from "./judge.mjs";
 import { mergeState } from "./merge.mjs";
-import { rotState } from "./rot.mjs";
-import { CLUSTER_STAGE, keptFindings, projectedClusterCalls, rulesState, VERIFY_MATCH } from "./rules.mjs";
+import { ROT_MATCH, rotState } from "./rot.mjs";
+import { CLUSTER_STAGE, rulesFindings, projectedClusterCalls, rulesState, VERIFY_MATCH } from "./rules.mjs";
 
 export const USD_PER_CALL = { judge: 0.0015, merge: 0.05, rot: 0.015, rules: 0.133, [CLUSTER_STAGE]: 0.069 };
 export const PRICE_BASIS = {
   judge: "measured: 0.0013-0.0015 USD a pair on earlier runs (haiku, one pair a call)",
   merge: "measured: 0.04-0.053 USD a pair, fix rounds included, on two mid-size open-source TS repositories (sonnet, medium)",
-  rot: "measured: 0.015 USD a question on one open-source TS repository (sonnet, medium)",
-  rules: "measured with version 0.3.0: 0.133 USD a rule, on 106 rules of one open-source TS repository (sonnet, medium)",
+  rot: "measured: 0.015 USD a question on one open-source TS repository (sonnet, medium); since 0.4.0 the reply also says whether the places differ today, which is not measured",
+  rules: "measured with version 0.3.0: 0.133 USD a rule, on 106 rules of one open-source TS repository (sonnet, medium); since 0.4.0 the reply also lists trial edits, which is not measured",
   [CLUSTER_STAGE]: "measured: 0.069 USD a call, on 4 calls for one open-source TS repository (sonnet, medium)",
 };
 export const PROJECTION = { sameShare: 0.31, relatedFamilyShare: 0.49, realShareOfMerged: 0.29, pairsPerGroup: 1.1, keptShareOfRot: 251 / 449, rulesPerFinding: 106 / 251 };
 export const PROJECTION_BASIS = "shares measured on two mid-size open-source TS repositories: judged same 28-34% of pairs, family pairs judged related 44-54%, merged pairs real 29%; 1.1 real pairs per question measured on one repository";
-const RULES_PROJECTION_BASIS = "shares measured on one open-source TS repository: 449 rot questions, 251 kept findings, 106 distinct rules";
+const RULES_PROJECTION_BASIS = "shares measured on one open-source TS repository: 449 rot questions, 251 kept findings, 106 distinct rules; dropped groups whose copies differ today are checked too and are not in these shares";
 export const STAGES = ["judge", "merge", "rot", "rules"];
 
 const ofStage = (row, stage) => row.stage === stage || row.stage.startsWith(`${stage}:`);
@@ -46,7 +46,7 @@ export function estimate(target, out, mergeGroups, { wanted, rulesModel }) {
   const ctx = { ...target, runs: Object.fromEntries(STAGES.map((s) => [s, "next"])) };
   const spend = new Spend(join(out, "ai-calls.jsonl"), Infinity);
   const price = (stage) => {
-    const match = stage === "rules" ? VERIFY_MATCH : {};
+    const match = { rules: VERIFY_MATCH, rot: ROT_MATCH }[stage] ?? {};
     const n = spend.answered(stage, match).length;
     return n ? { usd_per_call: round(spend.typical(stage, 0, match), 4), price_basis: `average of ${n} answered calls so far` } : { usd_per_call: USD_PER_CALL[stage], price_basis: PRICE_BASIS[stage] };
   };
@@ -74,7 +74,7 @@ export function estimate(target, out, mergeGroups, { wanted, rulesModel }) {
   if (judgeDone && mergeDone) {
     const rot = rotState(ctx, out, mergeGroups);
     all.rot = { calls: rot.todo.length, count_basis: retries ? RETRY_BASIS : "exact", ...price("rot") };
-    findings = keptFindings(rot).length + (wants("rot") ? Math.round(rot.todo.length * PROJECTION.keptShareOfRot) : 0);
+    findings = rulesFindings(rot).length + (wants("rot") ? Math.round(rot.todo.length * PROJECTION.keptShareOfRot) : 0);
     rotOpen = wants("rot") && rot.open.length > 0;
     if (wants("rot") && rot.todo.length) retries = true;
     state = rulesState(ctx, out, mergeGroups, rulesModel);

@@ -11,7 +11,8 @@ const ROT_TIMEOUT_MS = 10 * 60 * 1000;
 const ROT_CALL_MAX_USD = 0.5;
 export const MAX_PLACES_SHOWN = 12;
 export const MAX_LINES_PER_PLACE = 150;
-export const DROP_REASONS = ["external-spec", "tiny-helper", "test-fixture", "not-duplicate"];
+const TEST_FIXTURE = "test-fixture";
+export const DROP_REASONS = ["external-spec", "tiny-helper", TEST_FIXTURE, "not-duplicate"];
 export const RISKS = ["high", "medium", "low"];
 
 export function realPairs(ctx, out, mergeGroups) {
@@ -66,7 +67,7 @@ export function rotUnits(pairs) {
   });
 }
 
-const fenceFor = (text) => "`".repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+export const fenceFor = (text, shortest = 3) => "`".repeat(Math.max(shortest, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
 
 export function rotGroups(ctx, out, mergeGroups) {
   const read = placeReader(ctx.root);
@@ -102,6 +103,8 @@ Drop the group (keep false) when any of these holds, and name the first that app
 - "test-fixture": the places are tests, test fixtures or sample data;
 - "not-duplicate": the places do not hold the same rule, or share only language idiom.
 
+Whatever you decide, also say in "differs_today" whether the places already differ today in a way a user of the program could see and that does not look intended (for example a fix, a check or a wording that only one of them has). If they do, name the exact difference in "differs".
+
 risk: "high" when a one-sided change gives wrong results, lost or corrupted data, or a security gap; "medium" when it gives a visible inconsistency (wording, behaviour that differs between paths); "low" when the inconsistency stays internal.
 
 The places may hold more than one repeated rule; judge the one that would do the most harm, and list in "must_change" only the places that hold it. Base every statement on the code shown here; do not assume comments, callers or documents that are not shown.
@@ -110,16 +113,27 @@ Places (line numbers are those of the files as they are now):
 ${showPlaces(g.places, g.texts)}
 ${g.notes.length ? `\nNotes from the earlier step on what they share:\n${g.notes.map((n) => `- ${n}`).join("\n")}\n` : ""}
 End your reply with one JSON line and nothing after it:
-{"keep": true|false, "drop_reason": "<one of the four, or empty when kept>", "rule": "<what the places share, at most 20 words>", "reason": "<why this repetition is or is not a hazard, at most 25 words>", "breaks": "<what goes wrong if only one place changes, at most 30 words; empty when dropped>", "risk": "high|medium|low", "must_change": ["P1", "P2"]}`;
+{"keep": true|false, "drop_reason": "<one of the four, or empty when kept>", "rule": "<what the places share, at most 20 words>", "reason": "<why this repetition is or is not a hazard, at most 25 words>", "breaks": "<what goes wrong if only one place changes, at most 30 words; empty when dropped>", "risk": "high|medium|low", "must_change": ["P1", "P2"], "differs_today": true|false, "differs": "<the difference users can see today, at most 40 words>"}`;
 }
+
+const ROT_SHAPE = "keep-and-differs-today";
+export const ROT_MATCH = { shape: ROT_SHAPE };
+
+export function differenceToday(x) {
+  const text = typeof x.differs === "string" ? x.differs.trim() : "";
+  const today = typeof x.differs_today === "boolean" ? x.differs_today : Boolean(text);
+  return today ? text || "a difference the model did not describe" : "";
+}
+
+export const goesToRules = (r) => Boolean(r) && (r.keep || (Boolean(r.differs) && r.drop_reason !== TEST_FIXTURE));
 
 export const parseRot = (text) => lastJsonWhere(text, (x) => typeof x?.keep === "boolean");
 
 export function rotState(ctx, out, mergeGroups) {
   const d = join(out, "rot");
   const groups = rotGroups(ctx, out, mergeGroups);
-  const results = new Map(readJsonl(join(d, "results.jsonl")).map((r) => [r.id, { ...r, must_change: [...new Set(r.must_change)] }]));
-  const failures = readJsonl(join(d, "failures.jsonl"));
+  const results = new Map(readJsonl(join(d, "results.jsonl")).filter((r) => r.shape === ROT_SHAPE).map((r) => [r.id, { ...r, must_change: [...new Set(r.must_change)] }]));
+  const failures = readJsonl(join(d, "failures.jsonl")).filter((f) => f.shape === ROT_SHAPE);
   const fails = attemptCounts(ctx, "rot", failures, (f) => f.id);
   const todo = groups.filter((g) => !results.has(g.id) && (fails.get(g.id) ?? 0) < MAX_ATTEMPTS);
   return { d, groups, results, todo, open: neverGaveUp(todo, failures, (g) => g.id, (f) => f.id) };
@@ -132,9 +146,9 @@ export async function runRot({ ctx, out, spend, mergeGroups, model, effort, work
     recordStage(out, "rot");
     const settings = writeAgentSettings(cwd);
     return askAll({
-      spend, label: "rot", todoOf: () => rotState(ctx, out, mergeGroups).todo, workers, failuresPath: join(d, "failures.jsonl"), failureId: (g) => ({ id: g.id }),
+      spend, label: "rot", todoOf: () => rotState(ctx, out, mergeGroups).todo, workers, failuresPath: join(d, "failures.jsonl"), failureId: (g) => ({ id: g.id, ...ROT_MATCH }),
       callOf: (g) => ({
-        stage: "rot", maxUsd: ROT_CALL_MAX_USD, typical: estimate, item: g.id, model, effort, cwd, timeoutMs: ROT_TIMEOUT_MS,
+        stage: "rot", maxUsd: ROT_CALL_MAX_USD, typical: estimate, match: ROT_MATCH, item: g.id, model, effort, cwd, timeoutMs: ROT_TIMEOUT_MS,
         args: claudeArgs(model, effort, settings, ["--tools", ""]), prompt: rotPrompt(g),
       }),
       accept: (g, reply) => {
@@ -143,7 +157,7 @@ export async function runRot({ ctx, out, spend, mergeGroups, model, effort, work
         const must = (Array.isArray(x.must_change) ? x.must_change : []).map((p) => g.places[Number(String(p).replace(/^P/i, "")) - 1]).filter(Boolean);
         appendJsonl(join(d, "results.jsonl"), {
           id: g.id, keep: x.keep, drop_reason: x.keep ? "" : DROP_REASONS.includes(x.drop_reason) ? x.drop_reason : "other",
-          rule: String(x.rule ?? ""), reason: String(x.reason ?? ""), breaks: String(x.breaks ?? ""), risk: RISKS.includes(x.risk) ? x.risk : "low", must_change: must, model, effort,
+          rule: String(x.rule ?? ""), reason: String(x.reason ?? ""), breaks: String(x.breaks ?? ""), risk: RISKS.includes(x.risk) ? x.risk : "low", must_change: must, differs: differenceToday(x), model, effort, ...ROT_MATCH,
         });
         return true;
       },

@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 
+const KILL_GRACE_MS = 5000;
 const children = new Set();
 
 function killTree(child) {
@@ -20,15 +21,25 @@ export function killAllChildren() {
 
 export function runProcess(file, args, { cwd, env, input = "", timeoutMs, shell = false }) {
   return new Promise((resolve) => {
-    let settled = false, timedOut = false;
+    let settled = false, timedOut = false, grace = null;
     const out = [], err = [];
     const child = spawn(file, args, { cwd, env, shell, windowsHide: true, detached: process.platform !== "win32" });
     children.add(child);
-    const timer = setTimeout(() => { timedOut = true; killTree(child); }, timeoutMs);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child);
+      // A process the command left behind can hold the pipes after the command is gone, and then "close" never comes; KILL_GRACE_MS bounds the wait.
+      grace = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(child.exitCode, child.signalCode);
+      }, KILL_GRACE_MS);
+    }, timeoutMs);
     const finish = (code, signal, spawnError) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(grace);
       children.delete(child);
       resolve({ code, signal, timedOut, spawnError: spawnError ?? null, stdout: Buffer.concat(out).toString("utf8"), stderr: `${Buffer.concat(err).toString("utf8")}${spawnError ? String(spawnError) : ""}` });
     };

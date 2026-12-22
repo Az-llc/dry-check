@@ -31,7 +31,7 @@ export function removeWorkDir(dir) {
   liveDirs.delete(dir);
 }
 
-export async function withWorkDir(root, prefix, fn) {
+export async function withWorkDir(root, prefix, fn, { onLeft = null } = {}) {
   const dir = createWorkDir(root, prefix);
   let result;
   try {
@@ -41,7 +41,12 @@ export async function withWorkDir(root, prefix, fn) {
     removeLiveWorkDirs();
     throw e;
   }
-  removeWorkDir(dir);
+  try {
+    removeWorkDir(dir);
+  } catch (e) {
+    if (!onLeft) throw e;
+    onLeft(dir, e);
+  }
   return result;
 }
 
@@ -53,6 +58,7 @@ export function removeLiveWorkDirs() {
       continue;
     }
   }
+  return [...liveDirs];
 }
 
 export const copyable = (f) => !isAgentConfig(f) && !SECRET_FILE.test(f.split("/").at(-1));
@@ -78,7 +84,7 @@ export async function copyFiles(root, files, dest) {
   await Promise.all(files.map((f) => io(() => copyFile(join(root, f), join(dest, f)))));
 }
 
-export async function copyNodeModules(root, dest) {
+export async function copyNodeModules(root, dest, { fileLinks = false } = {}) {
   const from = join(root, "node_modules");
   const counts = { files: 0, bytes: 0, links: 0, links_skipped: 0 };
   if (!existsSync(from)) return counts;
@@ -101,7 +107,8 @@ export async function copyNodeModules(root, dest) {
         }
         const mapped = isInside(fromReal, target) ? join(dest, "node_modules", relative(fromReal, target))
           : isInside(rootReal, target) ? join(dest, relative(rootReal, target)) : null;
-        if (mapped && (await lstat(target)).isDirectory()) links.push([mapped, t]);
+        const directory = (await lstat(target)).isDirectory();
+        if (mapped && (directory || fileLinks)) links.push([mapped, t, directory]);
         else counts.links_skipped++;
       } else if (d.isDirectory()) await walk(s, t);
       else if (d.isFile()) {
@@ -115,9 +122,18 @@ export async function copyNodeModules(root, dest) {
     }));
   };
   await walk(from, join(dest, "node_modules"));
-  for (const [target, path] of links) {
-    await mkdir(target, { recursive: true });
-    await symlink(target, path, "junction");
+  for (const [target, path, directory] of links) {
+    if (directory) {
+      await mkdir(target, { recursive: true });
+      await symlink(target, path, "junction");
+    } else {
+      try {
+        await symlink(target, path, "file");
+      } catch {
+        counts.links_skipped++;
+        continue;
+      }
+    }
     counts.links++;
   }
   return counts;

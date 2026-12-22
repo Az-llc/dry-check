@@ -62,15 +62,17 @@ if (process.env.FAKE_BUDGET_HIT && kind === "judge" && mentions(process.env.FAKE
   }
   reply(JSON.stringify({ merged: false, shared: "", why: "cannot fix" }));
 } else if (kind === "rot") {
-  if (/retry limit/.test(prompt) && !process.env.FAKE_KEEP_ALL) reply(JSON.stringify({ keep: false, drop_reason: "external-spec", rule: "retry limit", reason: "fixed by the server", breaks: "", risk: "low", must_change: [] }));
+  if (/retry limit/.test(prompt) && !process.env.FAKE_KEEP_ALL) reply(JSON.stringify({ keep: false, differs_today: Boolean(process.env.FAKE_DIFFERS), differs: process.env.FAKE_DIFFERS ?? "", drop_reason: process.env.FAKE_DROP_REASON ?? "external-spec", rule: "retry limit", reason: "fixed by the server", breaks: "", risk: "low", must_change: [] }));
   else reply(`Reasoning.\n${JSON.stringify({ keep: true, drop_reason: "", rule: /retry limit/.test(prompt) ? "retry limit" : "order total with member discount and tax", reason: "two totals must agree", breaks: "invoices and orders disagree on the amount", risk: "high", must_change: ["P1", "P2"] })}`);
 } else if (kind === "group") {
   if (process.env.FAKE_GROUP_FAIL) reply("no idea");
   else reply(JSON.stringify({ groups: [...prompt.matchAll(/^(F\d+) \| /gm)].map((m) => [m[1]]) }));
 } else if (kind === "check") {
   const places = [...prompt.matchAll(/^### P\d+ (.+)$/gm)].map((m) => m[1]);
-  const diverged = process.env.FAKE_DIVERGED ? [{ places, difference: "rounding", scenario: "a member order" }] : [];
+  const differs = (name) => (process.env.FAKE_DIVERGED ?? "").split(",").includes(name);
+  const divergedIf = (name) => (differs(name) ? [{ places, difference: "rounding", scenario: "a member order" }] : []);
+  const edits = JSON.parse(process.env.FAKE_EDITS ?? "{}");
   if (process.env.FAKE_CHECK_FAIL) reply("no idea");
-  else if (/^- retry limit$/m.test(prompt)) reply(JSON.stringify({ verdict: "tests-catch", rule: "retry limit", reason: "a test pins it", breaks: "", risk: "", places: [], diverged: [] }));
-  else reply(`Checked.\n${JSON.stringify({ verdict: "hazard", rule: "order total", reason: "two copies", breaks: "totals disagree", risk: "high", places, diverged })}`);
+  else if (/^- retry limit$/m.test(prompt)) reply(JSON.stringify({ verdict: "tests-catch", rule: "retry limit", reason: "a test pins it", breaks: "retries differ", risk: "medium", places, diverged: divergedIf("tests-catch"), edits: edits["tests-catch"] }));
+  else reply(`Checked.\n${JSON.stringify({ verdict: "hazard", rule: "order total", reason: "two copies", breaks: "totals disagree", risk: "high", places, diverged: divergedIf("hazard"), edits: edits.hazard })}`);
 }

@@ -70,7 +70,7 @@ export function missingDependencies(root) {
 }
 
 export const missingDependenciesMessage = (root, missing) =>
-  `${missing.length} dependencies of ${root} are not installed in its node_modules (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", ..." : ""}), so the type check of the merge stage cannot tell a working merge from a broken one. ` +
+  `${missing.length} dependencies of ${root} are not installed in its node_modules (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", ..." : ""}), so a type check of a changed copy cannot tell a working change from a broken one. ` +
   `Install them first, without running their install scripts: ${INSTALL_HINT}. dry-check does not install anything itself.`;
 
 export const uncoveredMessage = (plan) =>
@@ -110,10 +110,10 @@ export function planTypeCheck(ts, ctx, explicit) {
   const kind = basename(config).startsWith("jsconfig") ? "jsconfig" : "tsconfig";
   const args = kind === "jsconfig" && !parsed.options.checkJs ? ["--checkJs", ...(parsed.options.allowJs ? [] : ["--allowJs"])] : [];
   const incremental = Boolean(parsed.options.incremental || parsed.options.composite);
-  return { kind, config, args, incremental, extra_files: [...new Set(extra)], uncovered, label: `tsc --noEmit -p ${config}${args.length ? ` ${args.join(" ")}` : ""}` };
+  return { kind, config, args, incremental, extra_files: [...new Set(extra)], files: [...names], uncovered, label: `tsc --noEmit -p ${config}${args.length ? ` ${args.join(" ")}` : ""}` };
 }
 
-export const publicPlan = ({ uncovered, ...p }) => ({ ...p, uncovered: uncovered.length, uncovered_sample: uncovered.slice(0, 5) });
+export const publicPlan = ({ uncovered, files, ...p }) => ({ ...p, uncovered: uncovered.length, uncovered_sample: uncovered.slice(0, 5) });
 
 export function writeGeneratedConfig(dir, ctx, tsVersion) {
   const major = Number(String(tsVersion).split(".")[0]);

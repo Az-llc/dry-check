@@ -13,13 +13,10 @@ export const BUDGET_HIT = "error_max_budget_usd";
 export const AGENT_SETTINGS = { disableAllHooks: true };
 export const SETTINGS_FILE = "dry-check-agent-settings.json";
 
+export const withoutAgentEnv = (base, keep = new Set()) => Object.fromEntries(Object.entries(base).filter(([k]) => !/^(CLAUDE|ANTHROPIC)/i.test(k) || keep.has(k.toUpperCase())));
+
 export function isolatedEnv(base = process.env) {
-  const env = {};
-  for (const [k, v] of Object.entries(base)) {
-    const u = k.toUpperCase();
-    if ((u.startsWith("CLAUDE") || u.startsWith("ANTHROPIC")) && !LOGIN_ENV.has(u)) continue;
-    env[k] = v;
-  }
+  const env = withoutAgentEnv(base, LOGIN_ENV);
   env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
   env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1";
   return env;

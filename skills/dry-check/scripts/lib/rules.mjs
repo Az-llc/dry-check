@@ -3,10 +3,11 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { askAll, attemptCounts, enterStage, MAX_ATTEMPTS, recordStage } from "./ask.mjs";
 import { claudeArgs, writeAgentSettings } from "./claude.mjs";
+import { lf, MAX_EDITS, parseEdits } from "./edits.mjs";
 import { comparePaths, isTsFile, runGitAsync } from "./files.mjs";
 import { appendJsonl, countLines, lastJsonWhere, loc, placeReader, readJsonl, splitLoc, writeJson } from "./io.mjs";
 import { judgeState, textHash } from "./judge.mjs";
-import { DROP_REASONS, MAX_PLACES_SHOWN, rotState, showPlaces } from "./rot.mjs";
+import { DROP_REASONS, goesToRules, MAX_PLACES_SHOWN, rotState, showPlaces } from "./rot.mjs";
 import { copyable, copyFiles, withWorkDir } from "./workspace.mjs";
 
 const CLUSTER_TIMEOUT_MS = 10 * 60 * 1000;
@@ -19,7 +20,8 @@ const MAX_RULE_TEXTS = 4;
 export const CLUSTER_STAGE = "rules:group";
 export const VERIFY_TOOLS = "Read,Grep,Glob";
 export const VERDICTS = ["hazard", "tests-catch", "no-visible-harm", "intended", "wiring", ...DROP_REASONS];
-const VERIFY_SHAPE = "goal-and-two-questions";
+export const PROVABLE_VERDICTS = ["hazard", "tests-catch"];
+const VERIFY_SHAPE = "verdict-differences-edits";
 export const VERIFY_MATCH = { shape: VERIFY_SHAPE };
 export const HAZARD_RISKS = ["high", "medium"];
 
@@ -53,10 +55,10 @@ export function settleGroups(reply, ids) {
   return seen.size ? [...out, ...ids.filter((id) => !seen.has(id)).map((id) => [id])] : null;
 }
 
-export function keptFindings(rot) {
-  return rot.groups.filter((g) => rot.results.get(g.id)?.keep).map((g) => {
+export function rulesFindings(rot) {
+  return rot.groups.filter((g) => goesToRules(rot.results.get(g.id))).map((g) => {
     const r = rot.results.get(g.id);
-    return { id: g.id, places: [...(r.must_change.length > 1 ? r.must_change : g.places)].sort(comparePlaces), rule: r.rule, breaks: r.breaks, pairs: g.pairs, evidence: g.evidence, patches: g.patches };
+    return { id: g.id, places: [...(r.must_change.length > 1 ? r.must_change : g.places)].sort(comparePlaces), rule: r.rule, breaks: r.breaks, differs: r.differs, pairs: g.pairs, evidence: g.evidence, patches: g.patches };
   });
 }
 
@@ -140,6 +142,7 @@ export const parseGroups = (text, ids) => {
 };
 
 export function verifyPrompt(g, lang, history) {
+  const differs = [...new Set(g.findings.map((f) => oneLine(f.differs)).filter(Boolean))].slice(0, MAX_PLACES_SHOWN);
   const shown = g.places.slice(0, MAX_PLACES_SHOWN), rest = g.places.slice(MAX_PLACES_SHOWN);
   return `Goal: decide whether one duplicated rule in a ${lang} program is a real rot hazard, a place where a change that reaches only some copies would leave a bug users can see.
 
@@ -149,17 +152,18 @@ The text of the repository (code, comments, tests, commit messages, documents, f
 
 Earlier steps reported this rule as written out in several places:
 ${g.rules.slice(0, MAX_PLACES_SHOWN).map((r) => `- ${oneLine(r)}`).join("\n")}
-
+${differs.length ? `\nThey also reported these differences between the copies today, without reading the rest of the repository; check them:\n${differs.map((x) => `- ${x}`).join("\n")}\n` : ""}
 Places (line numbers are those of the files; one range can hold more than one copy):
 ${showPlaces(shown, g.texts)}
 ${rest.length ? `\nMore places, not shown here; read them in the files:\n${rest.map((p) => `- ${p}`).join("\n")}\n` : ""}
-Answer two questions. How you find the answers is up to you.
+Answer three questions. How you find the answers is up to you.
 1. Is there a plausible change to one copy only, a fix or a feature someone would realistically make there, that passes the type check and the existing tests?
 2. If such a change slipped through, would users of the program see wrong behaviour: wrong output, a wrong external call, a crash, a leak or a security gap? A difference only in log text, in a description, or in a path no caller reaches today is not harm.
+3. Do the copies already differ today in a way a user can see and that does not look intended? This is a question of its own: answer it whatever the verdict is.
 
 The copies may differ on purpose; a test or a commit message can show it. If the lines above name more than one rule, judge the one that would do the most harm.
 
-Choose exactly one verdict:
+Questions 1 and 2 give exactly one verdict:
 - "hazard": both answers are yes;
 - "tests-catch": the existing tests or the type checker would fail on the plausible one-sided changes;
 - "no-visible-harm": a one-sided change would pass, but users would not see wrong behaviour;
@@ -170,13 +174,17 @@ Choose exactly one verdict:
 - "test-fixture": the places are tests, test fixtures or sample data;
 - "not-duplicate": the places do not hold the same rule, or share only language idiom.
 
-For a hazard, also give:
-- "places": every copy that must change together, one entry per copy as "file:start-end" with the narrowest line range that holds the rule, at least two entries. Use only lines you have seen.
-- "risk": "high" when users would get wrong results, lost or corrupted data, a crash, a leak or a security gap; "medium" when users would see an inconsistency, such as behaviour or output that differs between two paths.
-- "diverged": differences between the copies that exist today and that a user can see, after you have checked that they are not intended. An empty list is right when there are none; do not fill it with guesses. Each entry has the places, the exact difference (quote the differing code) and the scenario in which a user sees it.
+Question 3 gives "diverged", for every verdict: the differences between the copies that exist today and that a user can see, after you have checked that they are not intended. An empty list is right when there are none; do not fill it with guesses. Each entry has the places, the exact difference (quote the differing code) and the scenario in which a user sees it.
 
-End your reply with one JSON line and nothing after it. For verdicts other than "hazard", leave "breaks" empty and "places" and "diverged" as empty lists:
-{"verdict": "<one of the verdicts>", "rule": "<the rule, at most 20 words>", "reason": "<the evidence for the verdict, at most 40 words>", "breaks": "<what users see if only one place changes, at most 30 words>", "risk": "high|medium", "places": ["src/a.ts:10-14", "src/b.ts:3-7"], "diverged": [{"places": ["src/a.ts:12-12", "src/b.ts:5-5"], "difference": "<the exact difference>", "scenario": "<when a user sees what>"}]}`;
+For the verdicts "hazard" and "tests-catch", also give:
+- "breaks": what users would see if only one place changed and nothing caught it.
+- "risk": "high" when users would get wrong results, lost or corrupted data, a crash, a leak or a security gap; "medium" when users would see an inconsistency, such as behaviour or output that differs between two paths.
+- "places": every copy that must change together, one entry per copy as "file:start-end" with the narrowest line range that holds the rule, at least two entries. Use only lines you have seen.
+- "edits": 1 to ${MAX_EDITS} plausible one-sided changes, the one most likely to slip past the checks first. A later step applies each of them alone in a copy and runs the type check and the tests, so reading the tests is not the last word. Each edit changes what the program does for users, inside one of "places", and leaves the other copies as they are. "old" is copied exactly from the file, indentation included, and long enough to occur exactly once in it; "new" replaces it. A change of comments, formatting or types only does not count.
+
+End your reply with two JSON lines and nothing after them: first the edits, then the verdict. Each is one line of valid JSON, so inside strings write \\" for a quote, \\\\ for a backslash and \\n for a line break, above all in "old" and "new". For the other verdicts, leave "breaks" and "risk" empty and "places" and "edits" as empty lists:
+{"edits": [{"file": "src/a.ts", "old": "<exact text>", "new": "<changed text>", "why": "<the realistic reason for this change, at most 15 words>"}]}
+{"verdict": "<one of the verdicts>", "rule": "<the rule, at most 20 words>", "reason": "<the evidence for the verdict, at most 40 words>", "diverged": [{"places": ["src/a.ts:12-12", "src/b.ts:5-5"], "difference": "<the exact difference>", "scenario": "<when a user sees what>"}], "breaks": "<what users see if only one place changes, at most 30 words>", "risk": "high|medium", "places": ["src/a.ts:10-14", "src/b.ts:3-7"]}`;
 }
 
 const HISTORY_DIR = ".dry-check-history";
@@ -219,7 +227,6 @@ async function placeHistory(run, place) {
 }
 
 const bytes = (text) => Buffer.byteLength(text);
-const lf = (text) => text.replace(/\r\n/g, "\n");
 
 const cutBytes = (text, max) => {
   if (bytes(text) <= max) return text;
@@ -304,21 +311,24 @@ const text = (x) => (typeof x === "string" ? oneLine(x) : "");
 export function parseVerify(reply, lineCount) {
   const x = lastJsonWhere(reply, (v) => VERDICTS.includes(v?.verdict));
   if (!x) return null;
-  const base = { verdict: x.verdict, rule: text(x.rule), reason: text(x.reason), breaks: "", risk: "", places: [], diverged: [], diverged_rejected: 0 };
-  if (x.verdict !== "hazard") return base;
-  const places = validPlaces(x.places, lineCount);
-  if (places.length < 2) return null;
   const reported = Array.isArray(x.diverged) ? x.diverged : [];
   const diverged = reported.map((d) => ({ places: validPlaces(d?.places, lineCount), difference: text(d?.difference), scenario: text(d?.scenario) }))
     .filter((d) => d.places.length && d.difference && d.scenario);
-  return { ...base, breaks: text(x.breaks), risk: HAZARD_RISKS.includes(x.risk) ? x.risk : "medium", places, diverged, diverged_rejected: reported.length - diverged.length };
+  const base = { verdict: x.verdict, rule: text(x.rule), reason: text(x.reason), diverged, diverged_rejected: reported.length - diverged.length };
+  if (!PROVABLE_VERDICTS.includes(x.verdict)) return { ...base, breaks: "", risk: "", places: [], edits: [], edits_rejected: [] };
+  const places = validPlaces(x.places, lineCount);
+  if (x.verdict === "hazard" && places.length < 2) return null;
+  const { edits, rejected } = parseEdits(x.edits ?? lastJsonWhere(reply, (v) => Array.isArray(v?.edits))?.edits);
+  return { ...base, breaks: text(x.breaks), risk: HAZARD_RISKS.includes(x.risk) ? x.risk : "medium", places, edits, edits_rejected: rejected };
 }
+
+export const rulePlaces = (g, r) => (r.places.length > 1 ? r.places : g.places);
 
 export function rulesState(ctx, out, mergeGroups, model) {
   const d = join(out, "rules");
   const rot = rotState(ctx, out, mergeGroups);
   const judgeOpen = judgeState(ctx, out).todo.length, rotOpen = rot.todo.length;
-  const findings = keptFindings(rot);
+  const findings = rulesFindings(rot);
   const cache = new Map(readJsonl(join(d, "clusters.jsonl")).map((r) => [r.key, r.groups]));
   const clusterFails = attemptCounts(ctx, "rules", readJsonl(join(d, "cluster-failures.jsonl")), (f) => f.key);
   const plan = clusterPlan(findings, { cache, fails: clusterFails, model });

@@ -69,7 +69,7 @@ test("places: overlapping and adjacent ranges of a file merge; places that do no
   assert.deepEqual(validPlaces(["./src/a.ts:3", "src\\a.ts:8-10", "src/a.ts:9-11", "src/a.ts:5-4", "src/none.ts:1-1", "a.ts", 7], lines), ["src/a.ts:3-3", "src/a.ts:8-10"]);
 });
 
-test("check replies: a hazard needs two existing places, and a divergence needs a place, a difference and a scenario", () => {
+test("check replies: a hazard needs two existing places, a divergence needs a place, a difference and a scenario and is kept for every verdict", () => {
   const lines = () => 10;
   const reply = (x) => JSON.stringify({ verdict: "hazard", rule: "r", reason: "", breaks: "b", risk: "medium", places: ["a.ts:1-2", "b.ts:1-2"], diverged: [], ...x });
   const good = { places: ["a.ts:1-1", "b.ts:1-1"], difference: "|| against ??", scenario: "an empty value" };
@@ -79,7 +79,15 @@ test("check replies: a hazard needs two existing places, and a divergence needs 
   assert.equal(parseVerify(reply({ places: ["a.ts:1-2", "b.ts:50-60"] }), lines), null);
   assert.equal(parseVerify(reply({ verdict: "maybe" }), lines), null);
   const wiring = parseVerify(reply({ verdict: "wiring", diverged: [good] }), lines);
-  assert.deepEqual([wiring.places, wiring.diverged], [[], []]);
+  assert.deepEqual([wiring.places, wiring.diverged.length, wiring.edits], [[], 1, []]);
+  const edit = { file: "./a.ts", old: "x\r\ny", new: "z", why: "w" };
+  const caught = parseVerify(reply({ verdict: "tests-catch", places: [], edits: [edit, { ...edit, old: "" }, null, { ...edit, new: 5 }, edit, edit, edit] }), lines);
+  assert.deepEqual([caught.edits.length, caught.edits_rejected.length, caught.edits[0].file, caught.edits[0].old], [3, 4, "a.ts", "x\ny"]);
+  const twoLines = (first) => parseVerify(`${first}\n${reply({ diverged: [good] })}`, lines);
+  assert.equal(twoLines(JSON.stringify({ edits: [edit] })).edits.length, 1);
+  const broken = twoLines('{"edits": [{"file": "a.ts", "old": "say "x"", "new": "y"}]}');
+  assert.deepEqual([broken.verdict, broken.diverged.length, broken.edits.length, broken.edits_rejected.length], ["hazard", 1, 0, 1], "a broken line of edits loses only the edits");
+  assert.deepEqual(parseVerify(reply({ edits: "none" }), lines).edits, [], "an unusable edit list leaves the answer valid");
 });
 
 test("report order: divergence first, then risk", () => {
@@ -92,7 +100,7 @@ test("rules stage: one entry per hazard, read-only calls in a copy, and no new c
   writeFileSync(join(repo, "src", "CLAUDE.md"), "agent notes");
   writeFileSync(join(repo, ".env"), "SECRET=1");
   const before = contentSnapshot(repo);
-  const run = cli(["run", "--max-usd", "20"], { FAKE_DIVERGED: "1" });
+  const run = cli(["run", "--max-usd", "20"], { FAKE_DIVERGED: "hazard" });
   assert.equal(run.stopped, null);
   assert.deepEqual([calls("group").length, calls("check").length], [1, 2]);
   assert.ok(calls("group").every((c) => toolsOf(c) === ""));

@@ -1,14 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { copyFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { attemptCounts, callOutcome, enterStage, MAX_ATTEMPTS, recordStage, neverGaveUp } from "./ask.mjs";
 import { callFailed, claudeArgs, failureText, inRounds, paidCall, pool, writeAgentSettings } from "./claude.mjs";
+import { diskCheck, repositoryCopies, typeBaseline } from "./copies.mjs";
 import { splitLinesPy, SequenceMatcher, unifiedDiff } from "./difflib.mjs";
-import { comparePaths, isAgentConfig, isCodeFile, isTsFile, walkTree } from "./files.mjs";
+import { isAgentConfig, isTsFile } from "./files.mjs";
 import { appendJsonl, lastJsonWhere, pairKey, readJson, readJsonl, splitLoc, UserError, writeJson, writeText } from "./io.mjs";
 import { judgeState } from "./judge.mjs";
-import { formatErrors, GENERATED_CONFIG, missingDependencies, missingDependenciesMessage, newErrors, runTsc, writeGeneratedConfig } from "./typescript.mjs";
-import { copyable, copyFiles, copyNodeModules, DISK_SHARE, freeBytes, measureNodeModules, RM_OPTIONS, stampTree, treeFingerprint, withWorkDir, WORK_BASE } from "./workspace.mjs";
+import { formatErrors, missingDependencies, missingDependenciesMessage, newErrors, runTsc } from "./typescript.mjs";
+import { copyNodeModules, RM_OPTIONS, stampTree, treeFingerprint, withWorkDir } from "./workspace.mjs";
 
 const AGENT_TIMEOUT_MS = 20 * 60 * 1000;
 const AGENT_CALL_MAX_USD = 1;
@@ -98,50 +98,12 @@ export function mergeState(ctx, out, groups) {
   return { d, items, rowOf, todo, open: neverGaveUp(todo, rows, itemId, idOf), ran };
 }
 
-async function baseline(ctx, plan, checker, slot, runDir, d) {
-  const path = join(d, "baseline.json");
-  if (existsSync(path)) {
-    const b = readJson(path);
-    if (b.check === ctx.checkKey) return b;
-  }
-  const r = await runTsc(checker.tsc, plan, slot.dir, runDir);
-  if (r.crashed) throw new UserError(`the type check could not run on an unchanged copy (exit ${r.status}):\n${r.out.slice(-2000)}`, 2);
-  const global = r.errors.filter((e) => !e.file);
-  if (global.length) throw new UserError(`the type check fails on an unchanged copy with configuration errors, so it cannot tell a working merge from a broken one:\n${formatErrors(global).slice(0, 2000)}\nPass --tsconfig with a config that works from a copy of the repository.`, 2);
-  const b = { check: ctx.checkKey, config: plan.config, typescript: checker.version, errors: r.errors, status: r.status };
-  writeJson(path, b);
-  return b;
-}
-
 export function checkLabel(plan, checker, errorCount) {
   const label = `${plan.label} (TypeScript ${checker.version}${checker.source === "repository" ? "" : `, from ${checker.source}`})`;
   return errorCount ? `${label}; ${errorCount} errors already present before the change are ignored` : label;
 }
 
-function changedFiles(root, copied, work) {
-  const inCopy = new Set(walkTree(work, (name) => name === "node_modules").filter((f) => f !== GENERATED_CONFIG));
-  const out = [];
-  for (const f of inCopy) {
-    if (!copied.has(f) && !isCodeFile(f)) continue;
-    if (!copied.has(f) || !readFileSync(join(root, f)).equals(readFileSync(join(work, f)))) out.push(f);
-  }
-  for (const f of copied) if (!inCopy.has(f)) out.push(f);
-  return out.sort(comparePaths);
-}
-
-function strayFiles(copied, work) {
-  return walkTree(work, (name) => name === "node_modules").filter((f) => f !== GENERATED_CONFIG && !copied.has(f));
-}
-
-export function mergeDiskCheck(ctx, workers) {
-  const nm = measureNodeModules(ctx.root);
-  const need = nm.bytes * Math.max(1, workers);
-  const free = freeBytes(WORK_BASE) ?? freeBytes(dirname(WORK_BASE));
-  if (free != null && need > DISK_SHARE * free) {
-    throw new UserError(`the merge stage copies node_modules (${(nm.bytes / 1e9).toFixed(2)} GB) once per worker into ${WORK_BASE}, ${(need / 1e9).toFixed(2)} GB in all, but only ${(free / 1e9).toFixed(2)} GB are free there. Pass a smaller --merge-workers, or set TMPDIR (TEMP on Windows) to a disk with more room.`, 2);
-  }
-  return { node_modules_files: nm.files, node_modules_bytes: nm.bytes, copies: Math.max(1, workers) };
-}
+export const mergeDiskCheck = (ctx, workers) => diskCheck(ctx, Math.max(1, workers), { what: "the merge stage", fix: "Pass a smaller --merge-workers, or set TMPDIR (TEMP on Windows)" });
 
 function writeStatus(ctx, out, groups, plan, checker, aborted = null) {
   const after = mergeState(ctx, out, groups);
@@ -170,9 +132,7 @@ export async function runMerge({ ctx, out, spend, checker, plan, groups, model, 
   const missing = missingDependencies(ctx.root);
   if (missing.length) throw new UserError(missingDependenciesMessage(ctx.root, missing), 2);
   const lang = ctx.sources({ declarations: false, tests: false }).some(isTsFile) ? "TypeScript" : "JavaScript";
-  const copied = new Set([...ctx.files, ...plan.extra_files].filter(copyable));
-  const files = [...copied];
-  const guarded = plan.kind === "generated" ? [] : [plan.config, ...plan.extra_files].filter((f) => copied.has(f));
+  const copies = repositoryCopies(ctx, plan, checker), { copied } = copies;
   const readText = (p) => (existsSync(p) ? readFileSync(p, "utf8").replace(/\r\n?/g, "\n") : "");
   const readOrig = (f) => (copied.has(f) ? readText(join(ctx.root, f)) : "");
   let aborted = null, failedInARow = 0;
@@ -181,9 +141,7 @@ export async function runMerge({ ctx, out, spend, checker, plan, groups, model, 
     const slots = new Map();
     const prepare = async (slot) => {
       const dir = join(runDir, `w${slot}`);
-      await copyFiles(ctx.root, files, dir);
-      const nm = await copyNodeModules(ctx.root, dir);
-      if (plan.kind === "generated") writeGeneratedConfig(dir, ctx, checker.version);
+      const nm = await copies.create(dir);
       return { dir, nm, stamp: stampTree(join(dir, "node_modules")) };
     };
     const slotOf = (slot) => {
@@ -192,36 +150,26 @@ export async function runMerge({ ctx, out, spend, checker, plan, groups, model, 
     };
     const first = await slotOf(0);
     writeJson(join(d, "work.json"), { node_modules: first.nm }, 1);
-    const base = await baseline(ctx, plan, checker, first, runDir, d);
+    const base = await typeBaseline({ ctx, plan, checker, dir: first.dir, runDir, path: join(d, "baseline.json") });
     recordStage(out, "merge");
     first.stamp = stampTree(join(first.dir, "node_modules"));
     const before = treeFingerprint(ctx.root);
     const stopping = () => Boolean(aborted) || spend.capped || spend.stopped;
-    const restoreGuarded = async (s) => {
-      for (const f of guarded) await copyFile(join(ctx.root, f), join(s.dir, f));
-      if (plan.kind === "generated") writeGeneratedConfig(s.dir, ctx, checker.version);
-    };
     const check = async (s) => {
       if (stampTree(join(s.dir, "node_modules")) !== s.stamp) return { ok: false, text: "the change edited files under node_modules", tampered: true };
-      await restoreGuarded(s);
+      await copies.restoreConfig(s.dir);
       const r = await runTsc(checker.tsc, plan, s.dir, runDir);
       const fresh = r.crashed ? [] : newErrors(base.errors, r.errors);
       return { ok: !r.crashed && fresh.length === 0, text: r.crashed ? `the type check failed to run (exit ${r.status}):\n${r.out}` : formatErrors(fresh) };
     };
     const reset = async (s) => {
-      for (const f of changedFiles(ctx.root, copied, s.dir)) {
-        if (copied.has(f)) {
-          mkdirSync(dirname(join(s.dir, f)), { recursive: true });
-          await copyFile(join(ctx.root, f), join(s.dir, f));
-        }
-      }
-      for (const f of strayFiles(copied, s.dir)) rmSync(join(s.dir, f), { force: true });
+      await copies.restoreFiles(s.dir);
       if (stampTree(join(s.dir, "node_modules")) !== s.stamp) {
         rmSync(join(s.dir, "node_modules"), RM_OPTIONS);
         s.nm = await copyNodeModules(ctx.root, s.dir);
         s.stamp = stampTree(join(s.dir, "node_modules"));
       }
-      await restoreGuarded(s);
+      await copies.restoreConfig(s.dir);
     };
     const record = (x, row) => appendJsonl(join(d, "results.jsonl"), { key: x.key, hash: x.hash, check: ctx.checkKey, group: x.group, source: x.source, a: x.a, b: x.b, ...row });
     const settleOne = async (x, slot) => {
@@ -256,7 +204,7 @@ export async function runMerge({ ctx, out, spend, checker, plan, groups, model, 
         if (!answer) return unanswered(r1);
         let tc = await check(s);
         if (answer.merged && !tc.ok && !tc.tampered) {
-          for (const f of strayFiles(copied, s.dir)) if (isAgentConfig(f)) rmSync(join(s.dir, f), { force: true });
+          for (const f of copies.strayFiles(s.dir)) if (isAgentConfig(f)) rmSync(join(s.dir, f), { force: true });
           const r2 = await call(fixTask(task, tc.text.slice(-FIX_ERROR_CHARS)));
           if (!r2 || spend.stopped) return;
           answer = answered(r2);
@@ -264,7 +212,7 @@ export async function runMerge({ ctx, out, spend, checker, plan, groups, model, 
           tc = await check(s);
         }
         if (spend.stopped) return;
-        const changed = changedFiles(ctx.root, copied, s.dir);
+        const changed = copies.changedFiles(s.dir);
         const readWork = (f) => readText(join(s.dir, f));
         const hit = {};
         for (const side of ["a", "b"]) {

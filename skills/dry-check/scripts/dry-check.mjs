@@ -9,9 +9,10 @@ import { isInside, isTsFile, targetContext } from "./lib/files.mjs";
 import { readJson, round, UserError, writeJson } from "./lib/io.mjs";
 import { judgeState, runJudge } from "./lib/judge.mjs";
 import { checkLabel, DEFAULT_MERGE_GROUPS, mergeDiskCheck, runMerge } from "./lib/merge.mjs";
+import { runProve } from "./lib/prove.mjs";
 import { buildReport } from "./lib/report.mjs";
 import { rotState, runRot } from "./lib/rot.mjs";
-import { CLUSTER_STAGE, runRules } from "./lib/rules.mjs";
+import { CLUSTER_STAGE, rulesState, runRules } from "./lib/rules.mjs";
 import { estimate, spentByStage, STAGES, USD_PER_CALL } from "./lib/estimate.mjs";
 import { runFamiliesStage, runScriptsStage, sourceFingerprint } from "./lib/stages.mjs";
 import { missingDependencies, missingDependenciesMessage, planTypeCheck, publicPlan, resolveTypeScript, uncoveredMessage } from "./lib/typescript.mjs";
@@ -24,10 +25,19 @@ const HELP = `dry-check: find duplicated logic in a TypeScript/JavaScript reposi
   node dry-check.mjs scan     --root <repo> [same options as check] [--stages <list>]
   node dry-check.mjs estimate --root <repo> [--out <dir>] [--stages <list>]
   node dry-check.mjs run      --root <repo> --max-usd <n> [--out <dir>] [--stages judge,merge,rot,rules]
+  node dry-check.mjs prove    --root <repo> --test-command "<command>" [--out <dir>] [--prove-timeout <seconds>]
   node dry-check.mjs report   --root <repo> [--out <dir>]
 
 scan runs the free stages and prints the AI cost estimate. run makes the AI calls (judge, merge, rot,
 rules) and stops starting new calls once the AI spend recorded in the output folder reaches --max-usd.
+prove makes no AI calls. It applies the one-sided edits the rules stage proposed, one at a time, in a temporary copy of
+the repository, and runs the repository's type check and the test command there, to see which edits slip past them. The
+command runs through the shell with the repository's own code and whatever that does (network, services), so prove
+never runs without --test-command. A command that prints TAP or Jest-style JSON on stdout is read test by test
+(npx ava --tap, node --test --test-reporter=tap, npx jest --json, npx vitest run --reporter=json); any other
+command can only show that an edit is caught, through its exit code, not that it slips through. The shell is cmd.exe on
+Windows and /bin/sh elsewhere, so a package binary needs npx or a package script.
+--prove-timeout is the limit of one test run (default: three times the unchanged copy's run, at least 60 seconds).
 Every stage caches its results in the output folder, so running a command again resumes.
 --stages picks the AI stages; they always run in the order judge, merge, rot, rules. judge,rot,rules skips the
 merge: nothing is type-checked then, and the pairs judged only related are left out.
@@ -49,7 +59,7 @@ const DEFAULTS = {
 };
 
 const STORED = ["src", "tests", "tsconfig", "typescript"];
-const OPTIONS = new Set(["root", "out", "max-usd", "stages", "merge-groups", ...STORED, ...Object.keys(DEFAULTS)]);
+const OPTIONS = new Set(["root", "out", "max-usd", "stages", "merge-groups", "test-command", "prove-timeout", ...STORED, ...Object.keys(DEFAULTS)]);
 
 function parseCommandLine(argv) {
   const values = {}, positionals = [];
@@ -121,7 +131,7 @@ function describe(ctx, out, cfg) {
     ...base,
     typescript: { parser: { version: ts.parser.version, dir: ts.parser.dir }, checker: { version: ts.checker.version, dir: ts.checker.dir, source: ts.checker.source } },
     typecheck: { ...publicPlan(plan), label: checkLabel(plan, ts.checker, 0) },
-    node_modules: { files: nm.files, bytes: nm.bytes, note: "the merge stage copies it once per merge worker" },
+    node_modules: { files: nm.files, bytes: nm.bytes, note: "the merge stage copies it once per merge worker, prove copies it once" },
     ...(missing.length ? { missing_dependencies: missing } : {}),
     ...(warnings.length ? { warning: warnings.join("\n") } : {}),
     ts, plan,
@@ -148,12 +158,22 @@ const stagesOf = (v) => {
   return wanted;
 };
 
+function proveOptions(v) {
+  const command = (v["test-command"] ?? "").trim();
+  if (!command) throw new UserError("prove runs the repository's own code, so it needs --test-command <command>, the command the user agreed to run in a copy of the repository");
+  const timeoutSeconds = v["prove-timeout"] === undefined ? null : Number(v["prove-timeout"]);
+  if (timeoutSeconds !== null && !(timeoutSeconds > 0 && timeoutSeconds * 1000 < 2 ** 31)) throw new UserError(`--prove-timeout takes a number of seconds, not ${v["prove-timeout"]}`);
+  return { command, timeoutSeconds };
+}
+
+const notRemoved = (dirs) => (dirs.length ? { not_removed: dirs } : {});
+
 function onSignal(spend, out) {
   const stop = (signal) => {
     killAllChildren();
-    spend.settleAllAsEstimated(`stopped by ${signal}`);
-    removeLiveWorkDirs();
-    writeSync(1, `${JSON.stringify({ out, stopped: `interrupted by ${signal}`, spent_usd: round(spend.spent, 2) })}\n`);
+    spend?.settleAllAsEstimated(`stopped by ${signal}`);
+    const left = removeLiveWorkDirs();
+    writeSync(1, `${JSON.stringify({ out, ...notRemoved(left), stopped: `interrupted by ${signal}`, ...(spend ? { spent_usd: round(spend.spent, 2) } : {}) })}\n`);
     process.exit(130);
   };
   process.once("SIGINT", stop);
@@ -170,6 +190,7 @@ async function main() {
   const cmd = positionals[0];
   if (v.help || !cmd) return { help: HELP };
   const wanted = stagesOf(v);
+  const prove = cmd === "prove" ? proveOptions(v) : null;
   const estimateOptions = (out) => ({ wanted, rulesModel: rulesModelOf(v, out) });
   if (cmd === "check") {
     const { ctx, out, cfg, persist } = setup(v, { needScan: false });
@@ -195,6 +216,18 @@ async function main() {
   if (cmd === "report") {
     ctx.runs = lastRuns(out);
     return reportOf(ctx, out, mergeGroups, d, rulesModelOf(v, out));
+  }
+  if (prove) {
+    ctx.runs = lastRuns(out);
+    const rulesModel = rulesModelOf(v, out);
+    const rulesOf = () => rulesState(ctx, out, mergeGroups, rulesModel);
+    const { groups, results } = rulesOf();
+    if (!groups?.some((g) => results.has(g.key))) throw new UserError("prove tries the edits of the rules stage, and no rule has an answer yet; finish the run command first");
+    onSignal(null, out);
+    const r = await runProve({
+      ctx, out, rulesOf, ts: d.ts.parser.ts, checker: d.ts.checker, plan: d.plan, ...prove, log: (line) => process.stderr.write(`prove: ${line}\n`), report: () => reportOf(ctx, out, mergeGroups, d, rulesModel),
+    });
+    return { out, prove: r.status, stopped: r.status.aborted ? `aborted: ${r.status.aborted}` : null, ...(r.warning ? { warning: r.warning } : {}), report: r.report };
   }
   if (cmd !== "run") throw new UserError(`unknown command ${cmd}\n${HELP}`);
 
@@ -263,8 +296,8 @@ main().then((r) => {
   else process.stdout.write(`${JSON.stringify(r, null, 1)}\n`);
 }, (e) => {
   killAllChildren();
-  removeLiveWorkDirs();
-  process.stdout.write(`${JSON.stringify({ error: e.message })}\n`);
+  const left = removeLiveWorkDirs();
+  process.stdout.write(`${JSON.stringify({ error: e.message, ...notRemoved(left) })}\n`);
   if (!(e instanceof UserError)) process.stderr.write(`${e.stack}\n`);
   process.exitCode = e instanceof UserError ? e.exitCode : 1;
 });
